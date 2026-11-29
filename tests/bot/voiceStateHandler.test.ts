@@ -12,7 +12,12 @@ import { SqliteQueueStore } from '../../src/db/sqliteQueueStore.ts';
 import { createLogger } from '../../src/utils/logger.ts';
 import type { MusicService } from '../../src/music/musicService.ts';
 import { createBot } from '../../src/bot/createBot.ts';
-import { MAIN_NODE_ID } from '../../src/bot/createLavalinkManager.ts';
+import {
+  DEFAULT_NODE_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_NODE_REQUEST_TIMEOUT_MS,
+  DEFAULT_NODE_RETRY_AMOUNT,
+  MAIN_NODE_ID,
+} from '../../src/bot/createLavalinkManager.ts';
 import { handleVoiceStateUpdate } from '../../src/bot/voiceStateHandler.ts';
 import { main } from '../../src/index.ts';
 
@@ -293,11 +298,18 @@ test('createBot wires minimal intents, Lavalink options, raw forwarding, Spotify
     sessionId?: string;
     retryAmount?: number;
     retryDelay?: number;
+    requestSignalTimeoutMS?: number;
+    heartBeatInterval?: number;
+    closeOnError?: boolean;
   };
   assert.equal(firstNode.id, MAIN_NODE_ID);
   assert.equal(firstNode.sessionId, 'persisted-sess-99');
-  assert.equal(firstNode.retryAmount, 100);
+  assert.equal(firstNode.retryAmount, DEFAULT_NODE_RETRY_AMOUNT);
   assert.equal(firstNode.retryDelay, 5_000);
+  assert.equal(firstNode.requestSignalTimeoutMS, DEFAULT_NODE_REQUEST_TIMEOUT_MS);
+  assert.equal(firstNode.heartBeatInterval, DEFAULT_NODE_HEARTBEAT_INTERVAL_MS);
+  assert.equal(firstNode.closeOnError, false);
+  assert.equal(bot.lavalink.options.autoMove, true);
   assert.equal(bot.lavalink.options.playerOptions?.onDisconnect?.autoReconnect, false);
   assert.equal(bot.lavalink.options.playerOptions?.onEmptyQueue?.autoPlayFunction, null);
   assert.equal(bot.lavalink.options.queueOptions?.queueStore instanceof SqliteQueueStore, true);
@@ -381,6 +393,25 @@ test('main logs safe startup validation errors to stderr without leaking secrets
   assert.equal(child.status, 1);
   assert.match(child.stderr, /DISCORD_TOKEN/);
   assert.equal(child.stderr.includes('secret-direct-run-password'), false);
+});
+
+test('root index.js entrypoint builds/loads dist/index.js and delegates to main safely', () => {
+  const worktreeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const child = spawnSync(process.execPath, ['index.js'], {
+    cwd: worktreeRoot,
+    env: {
+      PATH: process.env.PATH ?? '',
+      SystemRoot: process.env.SystemRoot ?? '',
+      DOTENV_CONFIG_PATH: path.join(worktreeRoot, '.env.nonexistent-test'),
+      LAVALINK_PASSWORD: 'secret-root-entry-password',
+    },
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /DISCORD_TOKEN/);
+  assert.equal(child.stderr.includes('secret-root-entry-password'), false);
 });
 
 

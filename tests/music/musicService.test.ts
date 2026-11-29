@@ -1391,3 +1391,46 @@ test('smart queue supports playNext, duplicate detection, moveTrack, removeDupli
   await service.shutdownGracefully();
   db.close();
 });
+
+test('handleFreshNodeSession preserves active sessions and queues for guilds with live players on other healthy nodes', async () => {
+  const { db, sessionStore, queueStore, gateway, service } = createHarness();
+
+  const livePlayer = await gateway.createPlayer({
+    guildId: 'g-live',
+    voiceChannelId: 'vc-live',
+    textChannelId: 'tc-live',
+    volume: 80,
+  });
+  await livePlayer.connect();
+
+  await queueStore.set('g-live', JSON.stringify({ current: null, previous: [], tracks: [makeTrack('live-1')] }));
+  sessionStore.saveActivePlayer({
+    guildId: 'g-live',
+    voiceChannelId: 'vc-live',
+    textChannelId: 'tc-live',
+    repeatMode: 'queue',
+    panelChannelId: 'tc-live',
+    panelMessageId: 'panel-live',
+  });
+
+  await queueStore.set('g-dead', JSON.stringify({ current: null, previous: [], tracks: [makeTrack('dead-1')] }));
+  sessionStore.saveActivePlayer({
+    guildId: 'g-dead',
+    voiceChannelId: 'vc-dead',
+    textChannelId: 'tc-dead',
+    repeatMode: 'off',
+    panelChannelId: null,
+    panelMessageId: null,
+  });
+
+  await service.handleFreshNodeSession('main', 'sess-fresh-multi');
+
+  assert.equal(sessionStore.getNodeSessionId('main'), 'sess-fresh-multi');
+  assert.notEqual(sessionStore.getActivePlayer('g-live'), null);
+  assert.notEqual(await queueStore.get('g-live'), undefined);
+  assert.equal(sessionStore.getActivePlayer('g-dead'), null);
+  assert.equal(await queueStore.get('g-dead'), undefined);
+
+  await service.shutdownGracefully();
+  db.close();
+});

@@ -476,6 +476,7 @@ test('createLavalinkManager normalizes Spotify URIs in search and minifies reque
   const node = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
   Object.defineProperty(node, 'connected', { get: () => true });
   node.sessionId = 'sess-search';
+  node.info = { sourceManagers: ['youtube', 'spotify'] } as never;
 
   const searchCalls: Array<{ query: unknown; requester: unknown }> = [];
   node.search = async (query, requester) => {
@@ -699,6 +700,142 @@ test('createLavalinkManager.gateway.validateVoiceChannel maps Discord error code
       ]),
   });
   assert.deepEqual(await bridge.gateway.validateVoiceChannel('g1', 'vc-ok'), { ok: true });
+
+  db.close();
+});
+
+test('createLavalinkManager skips zombie nodes missing /v4/info and fails over to ready fallback node', async () => {
+  const db = openDatabase(':memory:');
+  const sessionStore = new SessionStoreRepository(db);
+  const queueStore = new SqliteQueueStore(db);
+  const logger = makeSilentLogger();
+  const client = makeFakeClient();
+
+  const bridge = createLavalinkManager({
+    client,
+    env: makeEnv({
+      lavalinkNodes: [
+        { id: MAIN_NODE_ID, host: 'broken.example', port: 443, password: 'p1', secure: true },
+        { id: 'fallback-1', host: 'backup.example', port: 443, password: 'p2', secure: true },
+      ],
+    }),
+    queueStore,
+    sessionStore,
+    logger,
+  });
+
+  const mainNode = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
+  const fallbackNode = bridge.lavalink.nodeManager.getNode('fallback-1')!;
+
+  // Zombie main node: WS connected & sessionId set, but info is null
+  Object.defineProperty(mainNode, 'connected', { get: () => true, configurable: true });
+  mainNode.sessionId = 's1';
+  mainNode.info = null;
+
+  assert.equal(bridge.gateway.hasConnectedNode(), false);
+  await assert.rejects(
+    () => bridge.gateway.search('g1', { query: 'test', source: 'ytmsearch' }, { id: 'u1' }),
+    /Nenhum nó Lavalink conectado/,
+  );
+
+  // Ready fallback node becomes available
+  Object.defineProperty(fallbackNode, 'connected', { get: () => true, configurable: true });
+  fallbackNode.sessionId = 's2';
+  fallbackNode.info = { sourceManagers: ['youtube'] } as never;
+
+  const searchedOn: string[] = [];
+  fallbackNode.search = async () => {
+    searchedOn.push(fallbackNode.id);
+    return {
+      loadType: 'track',
+      exception: null,
+      pluginInfo: {},
+      playlist: null,
+      tracks: [makeBuiltTrack(bridge, 'fb-1')],
+    };
+  };
+
+  assert.equal(bridge.gateway.hasConnectedNode(), true);
+  const result = await bridge.gateway.search(
+    'g1',
+    { query: 'test', source: 'ytmsearch' },
+    { id: 'u1' },
+  );
+  assert.deepEqual(searchedOn, ['fallback-1']);
+  assert.equal(result.tracks.length, 1);
+
+  bridge.gateway.createPlayer({
+    guildId: 'g-fb',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    volume: 80,
+  });
+  const created = bridge.lavalink.getPlayer('g-fb')!;
+  assert.equal(created.node?.id, 'fallback-1');
+
+  // Player stuck on zombie mainNode is automatically moved to ready fallbackNode on connect()
+  const rawStuck = bridge.lavalink.createPlayer({
+    guildId: 'g-stuck-node',
+    voiceChannelId: 'vc-2',
+    textChannelId: 'tc-2',
+    volume: 80,
+    node: mainNode,
+  });
+  assert.equal(rawStuck.node?.id, MAIN_NODE_ID);
+  const wrappedStuck = bridge.gateway.getPlayer('g-stuck-node')!;
+  await wrappedStuck.connect();
+  assert.equal(rawStuck.node?.id, 'fallback-1');
+
+  db.close();
+});
+
+test('createLavalinkManager recovers safely on error when node is connected without /v4/info and triggers 24/7 rejoin on connect', async () => {
+  const db = openDatabase(':memory:');
+  const sessionStore = new SessionStoreRepository(db);
+  const queueStore = new SqliteQueueStore(db);
+  const logger = makeSilentLogger();
+  const client = makeFakeClient();
+
+  const bridge = createLavalinkManager({
+    client,
+    env: makeEnv(),
+    queueStore,
+    sessionStore,
+    logger,
+  });
+
+  let rejoinCalls = 0;
+  const fakeMusicService = {
+    rejoin247Guilds: async () => {
+      rejoinCalls += 1;
+    },
+  } as unknown as MusicService;
+  bridge.bindEvents(fakeMusicService);
+
+  const node = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
+  Object.defineProperty(node, 'connected', { get: () => true, configurable: true });
+  node.info = null;
+
+  const resetCalls: Array<[boolean | undefined, boolean | undefined]> = [];
+  const disconnectReasons: Array<string | undefined> = [];
+  (
+    node as unknown as {
+      resetAckTimeouts: (heartbeat?: boolean, ping?: boolean) => void;
+    }
+  ).resetAckTimeouts = (heartbeat?: boolean, ping?: boolean) => {
+    resetCalls.push([heartbeat, ping]);
+  };
+  node.disconnect = (reason?: string) => {
+    disconnectReasons.push(reason);
+  };
+
+  bridge.lavalink.nodeManager.emit('error', node, new Error('Missing /v4/info'));
+  assert.deepEqual(resetCalls, [[true, true]]);
+  assert.deepEqual(disconnectReasons, ['MissingNodeInfo']);
+
+  bridge.lavalink.nodeManager.emit('connect', node);
+  await delay(10);
+  assert.equal(rejoinCalls, 1);
 
   db.close();
 });

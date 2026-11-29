@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "index.js",
   "scripts": {
     "dev": "node --disable-warning=ExperimentalWarning --import tsx src/index.ts",
     "build": "tsc",

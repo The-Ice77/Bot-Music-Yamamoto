@@ -1591,23 +1591,34 @@ export class MusicService {
   }
 
   /**
-   * Purges obsolete queue and session rows after an expired/fresh Lavalink session
-   * and triggers staggered 24/7 voice channel reconnection.
+   * Purges obsolete queue and session rows for guilds without live players after an expired/fresh
+   * Lavalink session (preserving guilds active on other healthy nodes) and triggers staggered 24/7 rejoin.
    */
   async handleFreshNodeSession(nodeId?: string, sessionId?: string): Promise<void> {
     if (nodeId && sessionId) {
       this.sessionStore.saveNodeSessionId(nodeId, sessionId);
     }
 
-    this.stopAllPanelUpdaters();
-
     const active = this.sessionStore.listActivePlayers();
+    let hasLivePlayersOnOtherNodes = false;
+
     for (const session of active) {
+      if (this.gateway.getPlayer(session.guildId)) {
+        hasLivePlayersOnOtherNodes = true;
+        continue;
+      }
+
+      this.stopPanelUpdater(session.guildId);
       this.panelTracker.clearPanel(session.guildId);
+      this.sessionStore.deleteActivePlayer(session.guildId);
+      await this.queueStore.delete(session.guildId);
     }
 
-    this.queueStore.clearAll();
-    this.sessionStore.clearAllActivePlayers();
+    if (!hasLivePlayersOnOtherNodes) {
+      this.stopAllPanelUpdaters();
+      this.queueStore.clearAll();
+      this.sessionStore.clearAllActivePlayers();
+    }
 
     await this.rejoin247Guilds();
   }

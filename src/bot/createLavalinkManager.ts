@@ -1,6 +1,7 @@
 import type { Client, Guild } from 'discord.js';
 import {
   LavalinkManager,
+  type LavalinkNode,
   type LavalinkPlayer,
   type LavalinkPlayerVoice,
   type LavalinkTrack,
@@ -8,7 +9,7 @@ import {
   type Track,
 } from 'lavalink-client';
 import { checkBotVoicePermissions } from '../commands/guards.js';
-import type { EnvConfig } from '../config/env.js';
+import type { EnvConfig, LavalinkNodeConfig } from '../config/env.js';
 import type { SessionStoreRepository } from '../db/sessionStoreRepository.js';
 import type { SqliteQueueStore } from '../db/sqliteQueueStore.js';
 import type {
@@ -26,6 +27,9 @@ import type { AppLogger } from '../utils/logger.js';
 import { countHumansInVoiceChannel } from './voiceStateHandler.js';
 
 export const MAIN_NODE_ID = 'main';
+export const DEFAULT_NODE_RETRY_AMOUNT = 1_000_000;
+export const DEFAULT_NODE_REQUEST_TIMEOUT_MS = 20_000;
+export const DEFAULT_NODE_HEARTBEAT_INTERVAL_MS = 45_000;
 
 const SPOTIFY_URI_PATTERN = /^spotify:(track|album|playlist|artist):([A-Za-z0-9_-]+)$/i;
 const DISCORD_NOT_FOUND_OR_FORBIDDEN = new Set([10003, 10004]);
@@ -110,28 +114,48 @@ function safeBuildTrack(
   }
 }
 
+function resolveNodeConfigs(env: EnvConfig): LavalinkNodeConfig[] {
+  if (env.lavalinkNodes && env.lavalinkNodes.length > 0) {
+    return env.lavalinkNodes;
+  }
+  return [
+    {
+      id: MAIN_NODE_ID,
+      host: env.LAVALINK_HOST,
+      port: env.LAVALINK_PORT,
+      password: env.LAVALINK_PASSWORD,
+      secure: env.LAVALINK_SECURE,
+    },
+  ];
+}
+
+function isNodeReady(node: LavalinkNode | null | undefined): boolean {
+  return Boolean(node && node.connected && node.sessionId && node.info);
+}
+
 /**
  * Creates a `LavalinkManager` configured for SQLite queue/session persistence,
  * `ytmsearch` fallback, and `MusicService`-owned disconnect/circuit-breaker lifecycles.
  */
 export function createLavalinkManager(deps: CreateLavalinkManagerDeps): LavalinkBridge {
-  const savedSessionId = deps.sessionStore.getNodeSessionId(MAIN_NODE_ID);
+  const nodeConfigs = resolveNodeConfigs(deps.env);
   const pendingAutoAdvance = new Map<string, GatewayTrack[]>();
   const resumedVoices = new Map<string, LavalinkPlayerVoice>();
 
   const lavalink = new LavalinkManager({
-    nodes: [
-      {
-        id: MAIN_NODE_ID,
-        host: deps.env.LAVALINK_HOST,
-        port: deps.env.LAVALINK_PORT,
-        authorization: deps.env.LAVALINK_PASSWORD,
-        secure: deps.env.LAVALINK_SECURE,
-        sessionId: savedSessionId ?? undefined,
-        retryAmount: 100,
-        retryDelay: 5_000,
-      },
-    ],
+    nodes: nodeConfigs.map((nodeCfg) => ({
+      id: nodeCfg.id,
+      host: nodeCfg.host,
+      port: nodeCfg.port,
+      authorization: nodeCfg.password,
+      secure: nodeCfg.secure,
+      sessionId: deps.sessionStore.getNodeSessionId(nodeCfg.id) ?? undefined,
+      retryAmount: DEFAULT_NODE_RETRY_AMOUNT,
+      retryDelay: 5_000,
+      requestSignalTimeoutMS: DEFAULT_NODE_REQUEST_TIMEOUT_MS,
+      heartBeatInterval: DEFAULT_NODE_HEARTBEAT_INTERVAL_MS,
+      closeOnError: false,
+    })),
     sendToShard: (guildId, payload) => {
       deps.client.guilds.cache.get(guildId)?.shard?.send(payload);
     },
@@ -139,6 +163,7 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
       id: deps.env.DISCORD_CLIENT_ID,
       username: deps.client.user?.username ?? 'DiscordMusicBot',
     },
+    autoMove: true,
     autoSkip: true,
     autoSkipOnResolveError: true,
     queueOptions: {
@@ -218,8 +243,14 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
         return player.connected;
       },
       queue,
-      connect: () => player.connect(),
-      play: () => player.play(),
+      connect: async () => {
+        await ensurePlayerOnReadyNode(player);
+        return player.connect();
+      },
+      play: async () => {
+        await ensurePlayerOnReadyNode(player);
+        return player.play();
+      },
       pause: () => player.pause(),
       resume: () => player.resume(),
       skip: async (skipTo = 1, throwError = true) => {
@@ -238,13 +269,39 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
     };
   }
 
-  function findConnectedNode() {
+  function findConnectedNode(): LavalinkNode | null {
     for (const node of lavalink.nodeManager.nodes.values()) {
-      if (node.connected && node.sessionId) {
+      if (isNodeReady(node)) {
         return node;
       }
     }
     return null;
+  }
+
+  async function ensurePlayerOnReadyNode(player: Player): Promise<void> {
+    if (isNodeReady(player.node)) {
+      return;
+    }
+    const readyNode = findConnectedNode();
+    if (!readyNode || readyNode.id === player.node?.id) {
+      return;
+    }
+
+    const fromNodeId = player.node?.id ?? null;
+    if (player.voice?.endpoint && player.voice?.sessionId && player.voice?.token) {
+      try {
+        await player.changeNode(readyNode, false);
+      } catch {
+        player.node = readyNode;
+      }
+    } else {
+      player.node = readyNode;
+    }
+
+    deps.logger.info(
+      { guildId: player.guildId, fromNodeId, toNodeId: readyNode.id },
+      'Player redirecionado para nó Lavalink saudável',
+    );
   }
 
   const gateway: LavalinkGateway = {
@@ -272,12 +329,14 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
     },
 
     createPlayer(options): GatewayPlayer {
+      const readyNode = findConnectedNode();
       const player = lavalink.createPlayer({
         guildId: options.guildId,
         voiceChannelId: options.voiceChannelId,
         textChannelId: options.textChannelId,
         volume: options.volume,
         selfDeaf: options.selfDeaf ?? true,
+        ...(readyNode ? { node: readyNode } : {}),
       });
       return wrapPlayer(player);
     },
@@ -297,7 +356,7 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
       const normalized = normalizeSearchQuery(searchQuery);
       const existingPlayer = lavalink.getPlayer(guildId);
       const node =
-        existingPlayer?.node?.connected && existingPlayer.node.sessionId
+        existingPlayer && isNodeReady(existingPlayer.node)
           ? existingPlayer.node
           : findConnectedNode();
 
@@ -461,19 +520,47 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
 
   function bindEvents(musicService: MusicService): void {
     lavalink.nodeManager.on('connect', (node) => {
-      deps.logger.info({ nodeId: node.id }, 'WebSocket do nó Lavalink conectado');
+      deps.logger.info(
+        {
+          nodeId: node.id,
+          host: node.options.host,
+          version: node.info?.version?.semver,
+        },
+        'WebSocket do nó Lavalink conectado',
+      );
+      safeAsync('nodeConnectRejoin247', async () => {
+        await musicService.rejoin247Guilds?.();
+      });
     });
 
     lavalink.nodeManager.on('disconnect', (node, reason) => {
-      deps.logger.warn({ nodeId: node.id, reason }, 'Nó Lavalink desconectado');
+      deps.logger.warn(
+        { nodeId: node.id, host: node.options.host, reason },
+        'Nó Lavalink desconectado',
+      );
     });
 
     lavalink.nodeManager.on('reconnecting', (node) => {
-      deps.logger.info({ nodeId: node.id }, 'Reconectando ao nó Lavalink...');
+      deps.logger.info({ nodeId: node.id, host: node.options.host }, 'Reconectando ao nó Lavalink...');
     });
 
     lavalink.nodeManager.on('error', (node, error) => {
-      deps.logger.error({ nodeId: node.id, err: error }, 'Erro no nó Lavalink');
+      deps.logger.error(
+        { nodeId: node.id, host: node.options.host, err: error },
+        'Erro no nó Lavalink',
+      );
+      if (node.connected && !node.info) {
+        deps.logger.warn(
+          { nodeId: node.id, host: node.options.host },
+          'Nó Lavalink conectado sem /v4/info; encerrando socket com segurança para reconectar',
+        );
+        (
+          node as unknown as {
+            resetAckTimeouts?: (heartbeat?: boolean, ping?: boolean) => void;
+          }
+        ).resetAckTimeouts?.(true, true);
+        node.disconnect('MissingNodeInfo');
+      }
     });
 
     lavalink.nodeManager.on('raw', (node, payload) => {
