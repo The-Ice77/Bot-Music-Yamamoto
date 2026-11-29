@@ -19,7 +19,11 @@ import {
   type GuildMessenger,
 } from '../../src/music/musicService.ts';
 import { buildControlButtons, type EditablePanelMessage, type PanelMessageRef } from '../../src/music/playerPanel.ts';
-import { createLavalinkManager, MAIN_NODE_ID } from '../../src/bot/createLavalinkManager.ts';
+import {
+  createLavalinkManager,
+  MAIN_NODE_ID,
+  scoreLavalinkNode,
+} from '../../src/bot/createLavalinkManager.ts';
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -836,6 +840,205 @@ test('createLavalinkManager recovers safely on error when node is connected with
   bridge.lavalink.nodeManager.emit('connect', node);
   await delay(10);
   assert.equal(rejoinCalls, 1);
+
+  db.close();
+});
+
+test('createLavalinkManager selects lowest-penalty ready node and keeps main on equal score', async () => {
+  const db = openDatabase(':memory:');
+  const sessionStore = new SessionStoreRepository(db);
+  const queueStore = new SqliteQueueStore(db);
+  const logger = makeSilentLogger();
+  const client = makeFakeClient();
+
+  const bridge = createLavalinkManager({
+    client,
+    env: makeEnv({
+      lavalinkNodes: [
+        { id: MAIN_NODE_ID, host: 'main.example', port: 443, password: 'p1', secure: true },
+        { id: 'fallback-1', host: 'backup.example', port: 443, password: 'p2', secure: true },
+      ],
+    }),
+    queueStore,
+    sessionStore,
+    logger,
+  });
+
+  const mainNode = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
+  const fallbackNode = bridge.lavalink.nodeManager.getNode('fallback-1')!;
+
+  for (const node of [mainNode, fallbackNode]) {
+    Object.defineProperty(node, 'connected', { get: () => true, configurable: true });
+    node.sessionId = `sess-${node.id}`;
+    node.info = { sourceManagers: ['youtube'] } as never;
+  }
+
+  // Tie score -> keeps insertion order (main preferred)
+  Object.defineProperty(mainNode, 'heartBeatPing', { get: () => 50, configurable: true });
+  Object.defineProperty(fallbackNode, 'heartBeatPing', { get: () => 50, configurable: true });
+  assert.equal(scoreLavalinkNode(mainNode), scoreLavalinkNode(fallbackNode));
+
+  const tiePlayer = bridge.gateway.createPlayer({
+    guildId: 'g-tie',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    volume: 80,
+  });
+  assert.equal(tiePlayer.nodeId, MAIN_NODE_ID);
+
+  // High ping + high CPU on main -> selects fallback-1
+  Object.defineProperty(mainNode, 'heartBeatPing', { get: () => 350, configurable: true });
+  mainNode.stats = {
+    players: 10,
+    playingPlayers: 8,
+    uptime: 10_000,
+    memory: { free: 100, used: 900, allocated: 1000, reservable: 1000 },
+    cpu: { cores: 2, systemLoad: 0.92, lavalinkLoad: 0.88 },
+    frameStats: { sent: 1000, nulled: 0, deficit: 25 },
+  };
+
+  Object.defineProperty(fallbackNode, 'heartBeatPing', { get: () => 25, configurable: true });
+  fallbackNode.stats = {
+    players: 1,
+    playingPlayers: 1,
+    uptime: 10_000,
+    memory: { free: 900, used: 100, allocated: 1000, reservable: 1000 },
+    cpu: { cores: 2, systemLoad: 0.1, lavalinkLoad: 0.05 },
+    frameStats: { sent: 1000, nulled: 0, deficit: 0 },
+  };
+
+  assert.ok(scoreLavalinkNode(fallbackNode) < scoreLavalinkNode(mainNode));
+  const fastPlayer = bridge.gateway.createPlayer({
+    guildId: 'g-fast',
+    voiceChannelId: 'vc-2',
+    textChannelId: 'tc-2',
+    volume: 80,
+  });
+  assert.equal(fastPlayer.nodeId, 'fallback-1');
+
+  db.close();
+});
+
+test('wrappedPlayer.skip performs direct single-PATCH replacement without sending encoded: null', async () => {
+  const db = openDatabase(':memory:');
+  const sessionStore = new SessionStoreRepository(db);
+  const queueStore = new SqliteQueueStore(db);
+  const logger = makeSilentLogger();
+  const client = makeFakeClient();
+
+  const bridge = createLavalinkManager({
+    client,
+    env: makeEnv(),
+    queueStore,
+    sessionStore,
+    logger,
+  });
+
+  const node = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
+  Object.defineProperty(node, 'connected', { get: () => true, configurable: true });
+  node.sessionId = 'sess-skip';
+  node.info = { sourceManagers: ['youtube'] } as never;
+
+  const updateCalls: Array<{
+    guildId: string;
+    noReplace?: boolean;
+    playerOptions?: { track?: { encoded?: string | null }; paused?: boolean };
+  }> = [];
+  node.updatePlayer = async (data) => {
+    updateCalls.push(data as never);
+    return {} as never;
+  };
+
+  const wrapped = bridge.gateway.createPlayer({
+    guildId: 'g-skip',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    volume: 80,
+  });
+  const rawPlayer = bridge.lavalink.getPlayer('g-skip')!;
+  rawPlayer.connected = true;
+  rawPlayer.playing = true;
+  rawPlayer.paused = true;
+
+  const t1 = makeBuiltTrack(bridge, '1');
+  const t2 = makeBuiltTrack(bridge, '2');
+  const t3 = makeBuiltTrack(bridge, '3');
+  const t4 = makeBuiltTrack(bridge, '4');
+  rawPlayer.queue.current = t1;
+  rawPlayer.queue.tracks.push(t2, t3, t4);
+
+  // Skip 1: directly sends t2 in a single updatePlayer PATCH with noReplace: false and paused: false
+  await wrapped.skip(1);
+  assert.equal(updateCalls.length, 1);
+  assert.equal(updateCalls[0].noReplace, false);
+  assert.equal(updateCalls[0].playerOptions?.track?.encoded, 'encoded-2');
+  assert.equal(updateCalls[0].playerOptions?.paused, false);
+  assert.equal(rawPlayer.queue.current?.info.identifier, '2');
+  assert.deepEqual(
+    rawPlayer.queue.tracks.map((t) => t.info.identifier),
+    ['3', '4'],
+  );
+  assert.equal(rawPlayer.queue.previous[0]?.info.identifier, '1');
+
+  // Enable queue repeat and skip 2 -> pushes t2 to end, skips t3, plays t4 in 1 PATCH
+  rawPlayer.repeatMode = 'queue';
+  await wrapped.skip(2);
+  assert.equal(updateCalls.length, 2);
+  assert.equal(updateCalls[1].noReplace, false);
+  assert.equal(updateCalls[1].playerOptions?.track?.encoded, 'encoded-4');
+  assert.equal(rawPlayer.queue.current?.info.identifier, '4');
+  assert.deepEqual(
+    rawPlayer.queue.tracks.map((t) => t.info.identifier),
+    ['2'],
+  );
+  assert.equal(rawPlayer.queue.previous[0]?.info.identifier, '2');
+
+  db.close();
+});
+
+test('createLavalinkManager forwards trackEnd event to MusicService.handleTrackEnd', () => {
+  const db = openDatabase(':memory:');
+  const sessionStore = new SessionStoreRepository(db);
+  const queueStore = new SqliteQueueStore(db);
+  const logger = makeSilentLogger();
+  const client = makeFakeClient();
+
+  const bridge = createLavalinkManager({
+    client,
+    env: makeEnv(),
+    queueStore,
+    sessionStore,
+    logger,
+  });
+
+  const ended: Array<{ guildId: string; reason?: string }> = [];
+  const fakeMusicService = {
+    handleTrackEnd: (guildId: string, reason?: string) => {
+      ended.push({ guildId, reason });
+    },
+  } as unknown as MusicService;
+  bridge.bindEvents(fakeMusicService);
+
+  const node = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
+  Object.defineProperty(node, 'connected', { get: () => true, configurable: true });
+  node.sessionId = 'sess-end';
+
+  const player = bridge.lavalink.createPlayer({
+    guildId: 'g-end',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    node,
+  });
+  const track = makeBuiltTrack(bridge, 'end-1');
+
+  bridge.lavalink.emit('trackEnd', player, track, {
+    type: 'TrackEndEvent',
+    guildId: 'g-end',
+    track: makeRawLavalinkTrack('end-1'),
+    reason: 'finished',
+  } as never);
+
+  assert.deepEqual(ended, [{ guildId: 'g-end', reason: 'finished' }]);
 
   db.close();
 });

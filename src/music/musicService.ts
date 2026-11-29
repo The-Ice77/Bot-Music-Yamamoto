@@ -14,7 +14,9 @@ import {
   type QueueTrackView,
 } from './playerPanel.js';
 import { classifyQuery } from './queryValidator.js';
+import { SearchCache } from './searchCache.js';
 import { TimerManager } from './timerManager.js';
+import { TrackPreResolver } from './trackPreResolver.js';
 
 export type { RepeatMode } from 'lavalink-client';
 
@@ -24,7 +26,7 @@ export type { RepeatMode } from 'lavalink-client';
  */
 export const LAVALINK_RESUME_TIMEOUT_SECONDS = 60;
 export const DEFAULT_REJOIN_STAGGER_MS = 250;
-export const DEFAULT_PANEL_UPDATE_INTERVAL_MS = 5_000;
+export const DEFAULT_PANEL_UPDATE_INTERVAL_MS = 15_000;
 
 const REPEAT_CYCLE_ORDER: readonly RepeatMode[] = ['off', 'track', 'queue'];
 
@@ -40,8 +42,13 @@ export interface GatewayTrack {
     uri?: string | null;
     artworkUrl?: string | null;
     isStream?: boolean;
+    sourceName?: string;
+    isrc?: string | null;
   };
   requester?: unknown;
+  pluginInfo?: Record<string, unknown>;
+  userData?: Record<string, unknown>;
+  preResolved?: boolean;
 }
 
 export interface GatewaySearchResult {
@@ -68,6 +75,7 @@ export interface GatewayQueue {
 }
 
 export interface GatewayPlayer {
+  readonly nodeId?: string | null;
   guildId: string;
   voiceChannelId: string | null;
   textChannelId: string | null;
@@ -313,6 +321,10 @@ export interface MusicServiceDeps {
   panelTracker?: PanelTracker;
   rejoinStaggerMs?: number;
   panelUpdateIntervalMs?: number;
+  searchCache?: SearchCache;
+  searchCacheTtlMs?: number;
+  searchCacheMaxEntries?: number;
+  preResolver?: TrackPreResolver;
 }
 
 interface PendingStagger {
@@ -405,12 +417,21 @@ export class MusicService {
   private readonly timers: TimerManager;
   private readonly circuitBreaker: TrackCircuitBreaker;
   private readonly panelTracker: PanelTracker;
+  private readonly searchCache: SearchCache;
+  private readonly preResolver: TrackPreResolver;
 
   private readonly botInitiatedDisconnects = new Set<string>();
   private readonly disconnectingGuilds = new Set<string>();
   private readonly emptyGuildChannels = new Set<string>();
   private readonly pausedByEmptyChannel = new Set<string>();
   private readonly guildLocks = new Map<string, Promise<void>>();
+  private readonly voiceConnectLocks = new Map<string, Promise<void>>();
+  private readonly pendingPlayCount = new Map<string, number>();
+  private readonly speculativeGuildPlayers = new Set<string>();
+  private readonly playbackTimingByGuild = new Map<
+    string,
+    { kind: 'play' | 'skip' | 'trackEnd'; startedAt: number }
+  >();
   private readonly pendingStaggers = new Set<PendingStagger>();
   private readonly previousVolumeByGuild = new Map<string, number>();
   private readonly panelUpdateIntervals = new Map<string, NodeJS.Timeout>();
@@ -442,10 +463,23 @@ export class MusicService {
       new PanelTracker((error) => {
         this.logger.warn({ err: error }, 'Erro inesperado ao desabilitar painel');
       });
+    this.searchCache =
+      deps.searchCache ??
+      new SearchCache({
+        ttlMs: deps.searchCacheTtlMs,
+        maxEntries: deps.searchCacheMaxEntries,
+      });
+    this.preResolver =
+      deps.preResolver ??
+      new TrackPreResolver({
+        search: (guildId, query, requester) => this.gateway.search(guildId, query, requester),
+        logger: this.logger,
+      });
   }
 
   /**
-   * Validates, searches, enforces `maxQueueSize`, ensures voice connection, and starts/queues playback.
+   * Validates, searches (with short-TTL cache), pre-connects voice in parallel,
+   * enforces `maxQueueSize`, and starts/queues playback.
    */
   async play(input: PlayInput): Promise<PlayResult> {
     const classification = classifyQuery(input.query, this.spotifyEnabled);
@@ -479,151 +513,277 @@ export class MusicService {
         ? { query: classification.query, source: classification.source }
         : { query: classification.query };
 
-    let searchResult: GatewaySearchResult;
+    const totalStart = performance.now();
+    let searchMs = 0;
+    let voiceConnectMs = 0;
+    let playPatchMs = 0;
+
+    const cachedResult = this.searchCache.get(searchQuery, input.requester);
+    const cacheHit = cachedResult !== null;
+    const preSettings = this.settingsRepo.getOrDefault(input.guildId);
+    const needsVoiceConnect =
+      !existingBeforeSearch ||
+      !existingBeforeSearch.connected ||
+      (existingBeforeSearch.voiceChannelId !== null &&
+        existingBeforeSearch.voiceChannelId !== input.voiceChannelId);
+
+    this.pendingPlayCount.set(input.guildId, (this.pendingPlayCount.get(input.guildId) ?? 0) + 1);
+
     try {
-      searchResult = await this.gateway.search(input.guildId, searchQuery, input.requester);
-    } catch (error) {
-      this.logger.warn({ err: error, guildId: input.guildId }, 'Falha ao buscar música no Lavalink');
-      return {
-        ok: false,
-        reason: 'LOAD_FAILED',
-        message: 'Não foi possível carregar a música ou playlist solicitada.',
-      };
-    }
+      const preConnectPromise: Promise<{ player: GatewayPlayer; created: boolean } | null> =
+        needsVoiceConnect
+          ? (async () => {
+              const vcStart = performance.now();
+              try {
+                const ensured = await this.ensureVoicePlayerLocked(
+                  input.guildId,
+                  input.voiceChannelId,
+                  input.textChannelId,
+                  preSettings.defaultVolume,
+                );
+                if (ensured.created) {
+                  this.speculativeGuildPlayers.add(input.guildId);
+                }
+                return ensured;
+              } finally {
+                voiceConnectMs = Math.round((performance.now() - vcStart) * 100) / 100;
+              }
+            })()
+          : Promise.resolve(null);
 
-    if (searchResult.loadType === 'error') {
-      this.logger.warn(
-        { guildId: input.guildId, exception: searchResult.exception },
-        'Lavalink retornou erro na busca',
-      );
-      return {
-        ok: false,
-        reason: 'LOAD_FAILED',
-        message: 'Não foi possível carregar a música ou playlist solicitada.',
-      };
-    }
+      const searchPromise: Promise<GatewaySearchResult> = cachedResult
+        ? Promise.resolve(cachedResult)
+        : (async () => {
+            const searchStart = performance.now();
+            try {
+              return await this.gateway.search(input.guildId, searchQuery, input.requester);
+            } finally {
+              searchMs = Math.round((performance.now() - searchStart) * 100) / 100;
+            }
+          })();
 
-    if (searchResult.loadType === 'empty' || searchResult.tracks.length === 0) {
-      return {
-        ok: false,
-        reason: 'NOT_FOUND',
-        message: 'Nenhuma música foi encontrada para essa busca.',
-      };
-    }
+      const [preConnectOutcome, searchOutcome] = await Promise.allSettled([
+        preConnectPromise,
+        searchPromise,
+      ]);
 
-    const isPlaylist = searchResult.loadType === 'playlist';
-    const candidates = isPlaylist ? searchResult.tracks : [searchResult.tracks[0]];
+      const shouldCleanupSpeculative =
+        (preConnectOutcome.status === 'fulfilled' && Boolean(preConnectOutcome.value?.created)) ||
+        this.speculativeGuildPlayers.has(input.guildId);
 
-    return this.withGuildLock(input.guildId, async () => {
-      const existingBeforeEnsure = this.gateway.getPlayer(input.guildId);
-      const queueLengthBeforeEnsure = existingBeforeEnsure
-        ? existingBeforeEnsure.queue.tracks.length
-        : 0;
-      if (queueLengthBeforeEnsure >= this.maxQueueSize) {
-        return {
-          ok: false,
-          reason: 'QUEUE_FULL',
-          message: `A fila atingiu o limite máximo de **${this.maxQueueSize}** músicas. Remova músicas ou limpe a fila antes de adicionar novas.`,
-        };
-      }
-
-      this.timers.cancel(input.guildId);
-      this.botInitiatedDisconnects.delete(input.guildId);
-      this.pausedByEmptyChannel.delete(input.guildId);
-
-      const settings = this.settingsRepo.getOrDefault(input.guildId);
-      const { player } = await this.ensureVoicePlayer(
-        input.guildId,
-        input.voiceChannelId,
-        input.textChannelId,
-        settings.defaultVolume,
-      );
-
-      // Re-check queue capacity immediately before insertion after async voice connect/move.
-      const availableSlots = Math.max(0, this.maxQueueSize - player.queue.tracks.length);
-      if (availableSlots === 0) {
-        return {
-          ok: false,
-          reason: 'QUEUE_FULL',
-          message: `A fila atingiu o limite máximo de **${this.maxQueueSize}** músicas. Remova músicas ou limpe a fila antes de adicionar novas.`,
-        };
-      }
-
-      const tracksToAdd = candidates.slice(0, availableSlots);
-      const addedCount = tracksToAdd.length;
-      const truncatedCount = candidates.length - addedCount;
-
-      if (settings.alwaysOn247) {
-        this.settingsRepo.update(input.guildId, {
-          voiceChannelId247: input.voiceChannelId,
-          textChannelId247: input.textChannelId,
-        });
-      }
-
-      let duplicateInQueue = false;
-      if (!isPlaylist && tracksToAdd.length > 0) {
-        const incomingKey = getTrackKey(tracksToAdd[0]);
-        const existingTracks: GatewayTrack[] = [
-          ...(player.queue.current ? [player.queue.current] : []),
-          ...player.queue.tracks,
-        ];
-        duplicateInQueue = existingTracks.some((track) => getTrackKey(track) === incomingKey);
-      }
-
-      const startedImmediately = !player.playing && !player.queue.current;
-      if (input.playNext && !startedImmediately) {
-        await player.queue.add(tracksToAdd, 0);
-      } else {
-        await player.queue.add(tracksToAdd);
-      }
-
-      if (startedImmediately) {
-        await player.play();
-      }
-
-      this.persistActiveSession(input.guildId, player, input.voiceChannelId, input.textChannelId);
-      if (!startedImmediately) {
-        void this.refreshActivePanel(input.guildId);
-      }
-
-      const firstTrack = tracksToAdd[0];
-      const playlistName =
-        isPlaylist ? (searchResult.playlist?.title ?? searchResult.playlist?.name ?? 'Playlist') : null;
-
-      let message: string;
-      if (isPlaylist) {
-        const positionNote = input.playNext && !startedImmediately ? ' no início da fila' : '';
-        message =
-          truncatedCount > 0
-            ? `Playlist **${playlistName}** adicionada${positionNote} com **${addedCount}** músicas (${truncatedCount} ignoradas pelo limite de ${this.maxQueueSize} da fila).`
-            : `Playlist **${playlistName}** adicionada${positionNote} com **${addedCount}** músicas.`;
-      } else {
-        const author = firstTrack.info.author ?? 'Desconhecido';
-        const duplicateSuffix = duplicateInQueue
-          ? ' (Aviso: esta música já estava na fila.)'
-          : '';
-        if (startedImmediately) {
-          message = `Tocando agora: **${firstTrack.info.title}** — ${author}.`;
-        } else if (input.playNext) {
-          message = `Adicionada como próxima da fila: **${firstTrack.info.title}** — ${author}.${duplicateSuffix}`;
-        } else {
-          message = `Adicionada à fila: **${firstTrack.info.title}** — ${author}.${duplicateSuffix}`;
+      if (searchOutcome.status === 'rejected') {
+        this.logger.warn(
+          { err: searchOutcome.reason, guildId: input.guildId },
+          'Falha ao buscar música no Lavalink',
+        );
+        if (shouldCleanupSpeculative) {
+          await this.cleanupSpeculativePlayerIfIdle(input.guildId);
         }
+        return {
+          ok: false,
+          reason: 'LOAD_FAILED',
+          message: 'Não foi possível carregar a música ou playlist solicitada.',
+        };
       }
 
-      return {
-        ok: true,
-        isPlaylist,
-        playlistName,
-        tracks: tracksToAdd,
-        firstTrack,
-        addedCount,
-        truncatedCount,
-        startedImmediately,
-        duplicateInQueue,
-        message,
-      };
-    });
+      const searchResult = searchOutcome.value;
+      if (searchResult.loadType === 'error') {
+        this.logger.warn(
+          { guildId: input.guildId, exception: searchResult.exception },
+          'Lavalink retornou erro na busca',
+        );
+        if (shouldCleanupSpeculative) {
+          await this.cleanupSpeculativePlayerIfIdle(input.guildId);
+        }
+        return {
+          ok: false,
+          reason: 'LOAD_FAILED',
+          message: 'Não foi possível carregar a música ou playlist solicitada.',
+        };
+      }
+
+      if (searchResult.loadType === 'empty' || searchResult.tracks.length === 0) {
+        if (shouldCleanupSpeculative) {
+          await this.cleanupSpeculativePlayerIfIdle(input.guildId);
+        }
+        return {
+          ok: false,
+          reason: 'NOT_FOUND',
+          message: 'Nenhuma música foi encontrada para essa busca.',
+        };
+      }
+
+      if (!cacheHit) {
+        this.searchCache.set(searchQuery, searchResult);
+      }
+
+      const isPlaylist = searchResult.loadType === 'playlist';
+      const candidates = isPlaylist ? searchResult.tracks : [searchResult.tracks[0]];
+
+      return await this.withGuildLock(input.guildId, async () => {
+        this.speculativeGuildPlayers.delete(input.guildId);
+
+        const existingBeforeEnsure = this.gateway.getPlayer(input.guildId);
+        const queueLengthBeforeEnsure = existingBeforeEnsure
+          ? existingBeforeEnsure.queue.tracks.length
+          : 0;
+        if (queueLengthBeforeEnsure >= this.maxQueueSize) {
+          return {
+            ok: false,
+            reason: 'QUEUE_FULL',
+            message: `A fila atingiu o limite máximo de **${this.maxQueueSize}** músicas. Remova músicas ou limpe a fila antes de adicionar novas.`,
+          };
+        }
+
+        this.timers.cancel(input.guildId);
+        this.botInitiatedDisconnects.delete(input.guildId);
+        this.pausedByEmptyChannel.delete(input.guildId);
+
+        const settings = this.settingsRepo.getOrDefault(input.guildId);
+        let player: GatewayPlayer;
+        if (
+          existingBeforeEnsure &&
+          existingBeforeEnsure.connected &&
+          (!existingBeforeEnsure.voiceChannelId ||
+            existingBeforeEnsure.voiceChannelId === input.voiceChannelId)
+        ) {
+          existingBeforeEnsure.textChannelId = input.textChannelId;
+          player = existingBeforeEnsure;
+        } else {
+          const vcStart = performance.now();
+          const ensured = await this.ensureVoicePlayerLocked(
+            input.guildId,
+            input.voiceChannelId,
+            input.textChannelId,
+            settings.defaultVolume,
+          );
+          if (voiceConnectMs === 0) {
+            voiceConnectMs = Math.round((performance.now() - vcStart) * 100) / 100;
+          }
+          player = ensured.player;
+        }
+
+        // Re-check queue capacity immediately before insertion after async voice connect/move.
+        const availableSlots = Math.max(0, this.maxQueueSize - player.queue.tracks.length);
+        if (availableSlots === 0) {
+          return {
+            ok: false,
+            reason: 'QUEUE_FULL',
+            message: `A fila atingiu o limite máximo de **${this.maxQueueSize}** músicas. Remova músicas ou limpe a fila antes de adicionar novas.`,
+          };
+        }
+
+        const tracksToAdd = candidates.slice(0, availableSlots);
+        const addedCount = tracksToAdd.length;
+        const truncatedCount = candidates.length - addedCount;
+
+        if (settings.alwaysOn247) {
+          this.settingsRepo.update(input.guildId, {
+            voiceChannelId247: input.voiceChannelId,
+            textChannelId247: input.textChannelId,
+          });
+        }
+
+        let duplicateInQueue = false;
+        if (!isPlaylist && tracksToAdd.length > 0) {
+          const incomingKey = getTrackKey(tracksToAdd[0]);
+          const existingTracks: GatewayTrack[] = [
+            ...(player.queue.current ? [player.queue.current] : []),
+            ...player.queue.tracks,
+          ];
+          duplicateInQueue = existingTracks.some((track) => getTrackKey(track) === incomingKey);
+        }
+
+        const startedImmediately = !player.playing && !player.queue.current;
+        if (input.playNext && !startedImmediately) {
+          await player.queue.add(tracksToAdd, 0);
+        } else {
+          await player.queue.add(tracksToAdd);
+        }
+
+        if (startedImmediately) {
+          this.playbackTimingByGuild.set(input.guildId, {
+            kind: 'play',
+            startedAt: performance.now(),
+          });
+          const playStart = performance.now();
+          try {
+            await player.play();
+          } catch (error) {
+            this.playbackTimingByGuild.delete(input.guildId);
+            throw error;
+          }
+          playPatchMs = Math.round((performance.now() - playStart) * 100) / 100;
+        }
+
+        this.persistActiveSession(input.guildId, player, input.voiceChannelId, input.textChannelId);
+        if (!startedImmediately) {
+          void this.refreshActivePanel(input.guildId);
+        }
+        this.scheduleNextTrackPreResolve(input.guildId);
+
+        const totalMs = Math.round((performance.now() - totalStart) * 100) / 100;
+        this.logger.info(
+          {
+            guildId: input.guildId,
+            nodeId: player.nodeId ?? null,
+            queryKind: classification.kind,
+            cacheHit,
+            startedImmediately,
+            searchMs,
+            voiceConnectMs,
+            playPatchMs,
+            totalMs,
+          },
+          'Comando play processado',
+        );
+
+        const firstTrack = tracksToAdd[0];
+        const playlistName =
+          isPlaylist ? (searchResult.playlist?.title ?? searchResult.playlist?.name ?? 'Playlist') : null;
+
+        let message: string;
+        if (isPlaylist) {
+          const positionNote = input.playNext && !startedImmediately ? ' no início da fila' : '';
+          message =
+            truncatedCount > 0
+              ? `Playlist **${playlistName}** adicionada${positionNote} com **${addedCount}** músicas (${truncatedCount} ignoradas pelo limite de ${this.maxQueueSize} da fila).`
+              : `Playlist **${playlistName}** adicionada${positionNote} com **${addedCount}** músicas.`;
+        } else {
+          const author = firstTrack.info.author ?? 'Desconhecido';
+          const duplicateSuffix = duplicateInQueue
+            ? ' (Aviso: esta música já estava na fila.)'
+            : '';
+          if (startedImmediately) {
+            message = `Tocando agora: **${firstTrack.info.title}** — ${author}.`;
+          } else if (input.playNext) {
+            message = `Adicionada como próxima da fila: **${firstTrack.info.title}** — ${author}.${duplicateSuffix}`;
+          } else {
+            message = `Adicionada à fila: **${firstTrack.info.title}** — ${author}.${duplicateSuffix}`;
+          }
+        }
+
+        return {
+          ok: true,
+          isPlaylist,
+          playlistName,
+          tracks: tracksToAdd,
+          firstTrack,
+          addedCount,
+          truncatedCount,
+          startedImmediately,
+          duplicateInQueue,
+          message,
+        };
+      });
+    } finally {
+      const remaining = (this.pendingPlayCount.get(input.guildId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.pendingPlayCount.delete(input.guildId);
+      } else {
+        this.pendingPlayCount.set(input.guildId, remaining);
+      }
+    }
   }
 
   /**
@@ -736,7 +896,26 @@ export class MusicService {
       };
     }
 
-    await player.skip(amount);
+    this.playbackTimingByGuild.set(guildId, { kind: 'skip', startedAt: performance.now() });
+    const skipStart = performance.now();
+    try {
+      await player.skip(amount);
+    } catch (error) {
+      this.playbackTimingByGuild.delete(guildId);
+      throw error;
+    }
+    const skipPatchMs = Math.round((performance.now() - skipStart) * 100) / 100;
+    this.logger.info(
+      {
+        guildId,
+        nodeId: player.nodeId ?? null,
+        amount,
+        skipPatchMs,
+      },
+      'Comando skip enviado ao Lavalink',
+    );
+    this.scheduleNextTrackPreResolve(guildId);
+
     return {
       ok: true,
       skippedTitle,
@@ -764,6 +943,8 @@ export class MusicService {
     this.timers.cancel(guildId);
     this.stopPanelUpdater(guildId);
     this.previousVolumeByGuild.delete(guildId);
+    this.playbackTimingByGuild.delete(guildId);
+    this.speculativeGuildPlayers.delete(guildId);
     this.circuitBreaker.reset(guildId);
     this.pausedByEmptyChannel.delete(guildId);
     await this.disableActivePanel(guildId);
@@ -806,6 +987,7 @@ export class MusicService {
     }
 
     await player.queue.shuffle();
+    this.scheduleNextTrackPreResolve(guildId);
     void this.refreshActivePanel(guildId);
     return {
       ok: true,
@@ -1000,6 +1182,9 @@ export class MusicService {
 
     const removedTrack = player.queue.tracks[index];
     await player.queue.splice(index, 1);
+    if (position === 1) {
+      this.scheduleNextTrackPreResolve(guildId);
+    }
     void this.refreshActivePanel(guildId);
 
     return {
@@ -1068,6 +1253,9 @@ export class MusicService {
     const track = player.queue.tracks[fromPosition - 1];
     await player.queue.splice(fromPosition - 1, 1);
     await player.queue.add(track, toPosition - 1);
+    if (fromPosition === 1 || toPosition === 1) {
+      this.scheduleNextTrackPreResolve(guildId);
+    }
     void this.refreshActivePanel(guildId);
 
     return {
@@ -1128,6 +1316,7 @@ export class MusicService {
       await player.queue.splice(duplicateIndices[idx], 1);
     }
 
+    this.scheduleNextTrackPreResolve(guildId);
     void this.refreshActivePanel(guildId);
 
     return {
@@ -1242,7 +1431,7 @@ export class MusicService {
 
     return this.withGuildLock(guildId, async () => {
       const settings = this.settingsRepo.getOrDefault(guildId);
-      const { player, created } = await this.ensureVoicePlayer(
+      const { player, created } = await this.ensureVoicePlayerLocked(
         guildId,
         voiceChannelId,
         textChannelId,
@@ -1281,7 +1470,20 @@ export class MusicService {
   }
 
   /**
-   * Handles Lavalink `trackStart`: resets circuit breaker, disables old panel, sends new panel, and persists state.
+   * Records track-end timestamps for automatic transition latency telemetry.
+   */
+  handleTrackEnd(guildId: string, reason?: string): void {
+    if (reason === 'finished' || reason === 'loadFailed') {
+      this.playbackTimingByGuild.set(guildId, {
+        kind: 'trackEnd',
+        startedAt: performance.now(),
+      });
+    }
+  }
+
+  /**
+   * Handles Lavalink `trackStart`: resets circuit breaker, disables old panel in parallel with sending new panel,
+   * logs transition latency, triggers background pre-resolution, and persists state.
    */
   async handleTrackStart(guildId: string, track: GatewayTrack | null = null): Promise<void> {
     this.circuitBreaker.recordSuccess(guildId);
@@ -1289,16 +1491,34 @@ export class MusicService {
     this.botInitiatedDisconnects.delete(guildId);
     this.pausedByEmptyChannel.delete(guildId);
 
-    await this.disableActivePanel(guildId);
+    const disableOldPanelPromise = this.disableActivePanel(guildId);
 
     const player = this.gateway.getPlayer(guildId);
     if (!player) {
+      await disableOldPanelPromise;
       return;
     }
 
     const activeTrack = track ?? player.queue.current;
     if (!activeTrack) {
+      await disableOldPanelPromise;
       return;
+    }
+
+    const timing = this.playbackTimingByGuild.get(guildId);
+    if (timing) {
+      this.playbackTimingByGuild.delete(guildId);
+      this.logger.info(
+        {
+          guildId,
+          nodeId: player.nodeId ?? null,
+          trigger: timing.kind,
+          transitionMs: Math.round((performance.now() - timing.startedAt) * 100) / 100,
+          sourceName: activeTrack.info.sourceName ?? null,
+          preResolved: Boolean(activeTrack.preResolved),
+        },
+        'Faixa iniciada no Lavalink',
+      );
     }
 
     const textChannelId = this.resolveTextChannelId(guildId, player);
@@ -1324,7 +1544,9 @@ export class MusicService {
       }
     }
 
+    await disableOldPanelPromise;
     this.persistActiveSession(guildId, player, undefined, textChannelId ?? undefined, panelRef);
+    this.scheduleNextTrackPreResolve(guildId);
   }
 
   /**
@@ -1357,6 +1579,7 @@ export class MusicService {
     this.stopPanelUpdater(guildId);
     await this.disableActivePanel(guildId);
     this.pausedByEmptyChannel.delete(guildId);
+    this.playbackTimingByGuild.delete(guildId);
 
     const player = this.gateway.getPlayer(guildId);
     const settings = this.settingsRepo.getOrDefault(guildId);
@@ -1421,6 +1644,8 @@ export class MusicService {
     this.timers.cancel(guildId);
     this.stopPanelUpdater(guildId);
     this.previousVolumeByGuild.delete(guildId);
+    this.playbackTimingByGuild.delete(guildId);
+    this.speculativeGuildPlayers.delete(guildId);
     this.circuitBreaker.reset(guildId);
     this.emptyGuildChannels.delete(guildId);
     this.pausedByEmptyChannel.delete(guildId);
@@ -1696,12 +1921,19 @@ export class MusicService {
    */
   async shutdownGracefully(): Promise<void> {
     this.shuttingDown = true;
+    this.preResolver.stop();
+    this.playbackTimingByGuild.clear();
     this.timers.clearAll();
     this.stopAllPanelUpdaters();
     for (const pending of Array.from(this.pendingStaggers)) {
       pending.resolve();
     }
     this.pendingStaggers.clear();
+    try {
+      this.queueStore.flush?.();
+    } catch (error) {
+      this.logger.warn({ err: error }, 'Erro ao descarregar fila SQLite no shutdown');
+    }
     this.logger.info('MusicService encerrado graciosamente preservando players ativos no Lavalink');
   }
 
@@ -1713,6 +1945,10 @@ export class MusicService {
   ): Promise<void> {
     const player = this.gateway.getPlayer(guildId);
     const activeTrack = track ?? player?.queue.current ?? null;
+    if (activeTrack) {
+      this.searchCache.invalidateTrack(activeTrack.info.identifier, activeTrack.info.uri);
+      this.preResolver.invalidate(activeTrack);
+    }
     const title = activeTrack?.info.title ?? 'Faixa desconhecida';
     const uri = activeTrack?.info.uri ?? null;
     const textChannelId = this.resolveTextChannelId(guildId, player);
@@ -1799,6 +2035,8 @@ export class MusicService {
     this.emptyGuildChannels.delete(guildId);
     this.pausedByEmptyChannel.delete(guildId);
     this.previousVolumeByGuild.delete(guildId);
+    this.playbackTimingByGuild.delete(guildId);
+    this.speculativeGuildPlayers.delete(guildId);
     await this.disableActivePanel(guildId);
     this.sessionStore.deleteActivePlayer(guildId);
 
@@ -2013,6 +2251,47 @@ export class MusicService {
     return { ok: true, player };
   }
 
+  private scheduleNextTrackPreResolve(guildId: string): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    this.preResolver.scheduleNext(guildId, () => this.gateway.getPlayer(guildId));
+  }
+
+  private async cleanupSpeculativePlayerIfIdle(guildId: string): Promise<void> {
+    await this.withGuildLock(guildId, async () => {
+      const player = this.gateway.getPlayer(guildId);
+      if (!player) {
+        this.speculativeGuildPlayers.delete(guildId);
+        return;
+      }
+      if (player.playing || player.queue.current || player.queue.tracks.length > 0) {
+        this.speculativeGuildPlayers.delete(guildId);
+        return;
+      }
+      if (this.settingsRepo.getOrDefault(guildId).alwaysOn247) {
+        this.speculativeGuildPlayers.delete(guildId);
+        return;
+      }
+      if ((this.pendingPlayCount.get(guildId) ?? 0) > 1) {
+        return;
+      }
+      this.speculativeGuildPlayers.delete(guildId);
+      await this.disconnectBotInitiated(guildId, 'searchFailed');
+    });
+  }
+
+  private async ensureVoicePlayerLocked(
+    guildId: string,
+    voiceChannelId: string,
+    textChannelId: string,
+    defaultVolume: number,
+  ): Promise<{ player: GatewayPlayer; created: boolean }> {
+    return this.withVoiceConnectLock(guildId, () =>
+      this.ensureVoicePlayer(guildId, voiceChannelId, textChannelId, defaultVolume),
+    );
+  }
+
   private async ensureVoicePlayer(
     guildId: string,
     voiceChannelId: string,
@@ -2043,6 +2322,26 @@ export class MusicService {
       await existing.changeVoiceState({ voiceChannelId, selfDeaf: true });
     }
     return { player: existing, created: false };
+  }
+
+  private async withVoiceConnectLock<T>(guildId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.voiceConnectLocks.get(guildId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.voiceConnectLocks.set(guildId, chained);
+
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.voiceConnectLocks.get(guildId) === chained) {
+        this.voiceConnectLocks.delete(guildId);
+      }
+    }
   }
 
   private async withGuildLock<T>(guildId: string, task: () => Promise<T>): Promise<T> {

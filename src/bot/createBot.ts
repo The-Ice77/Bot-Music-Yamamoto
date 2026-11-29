@@ -224,6 +224,12 @@ export function createBot(env: EnvConfig, options: CreateBotOptions = {}): BotRu
       }
 
       try {
+        queueStore.flush();
+      } catch (error) {
+        logger.warn({ err: error }, 'Erro ao descarregar fila SQLite durante shutdown');
+      }
+
+      try {
         db.close();
       } catch (error) {
         logger.warn({ err: error }, 'Erro ao fechar banco SQLite durante shutdown');

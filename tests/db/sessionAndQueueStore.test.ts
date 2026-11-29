@@ -95,3 +95,46 @@ test('SqliteQueueStore persists, parses, deletes, and handles corrupt JSON safel
   assert.equal(await store.get('g-arr'), undefined);
   db.close();
 });
+
+test('SqliteQueueStore write-behind cache serves reads immediately and batches flush/delete to SQLite', async () => {
+  const db = openDatabase(':memory:');
+  const store = new SqliteQueueStore(db, { flushDelayMs: 25 });
+
+  await store.set('g-wb-1', JSON.stringify({ current: null, previous: [], tracks: [{ encoded: 'a', info: { title: 'A' } }] }));
+  await store.set('g-wb-2', JSON.stringify({ current: null, previous: [], tracks: [{ encoded: 'b', info: { title: 'B' } }] }));
+
+  // Immediately readable from write-behind cache before SQLite flush
+  const cached1 = await store.get('g-wb-1');
+  assert.match(cached1 ?? '', /"title":"A"/);
+  const beforeFlushRows = db.prepare('SELECT guild_id FROM lavalink_queues').all() as Array<{ guild_id: string }>;
+  assert.equal(beforeFlushRows.length, 0);
+
+  // Explicit flush persists batched writes in SQLite
+  store.flush();
+  const afterFlushRows = db
+    .prepare('SELECT guild_id, queue_json FROM lavalink_queues ORDER BY guild_id')
+    .all() as Array<{ guild_id: string; queue_json: string }>;
+  assert.equal(afterFlushRows.length, 2);
+  assert.equal(afterFlushRows[0].guild_id, 'g-wb-1');
+  assert.equal(afterFlushRows[1].guild_id, 'g-wb-2');
+
+  // Deleting an uncached-after-flush entry removes it immediately from cache and on flush from SQLite
+  const deleted = await store.delete('g-wb-1');
+  assert.equal(deleted, true);
+  assert.equal(await store.get('g-wb-1'), undefined);
+  assert.equal(await store.delete('g-wb-1'), false);
+
+  store.flush();
+  const afterDeleteRows = db.prepare('SELECT guild_id FROM lavalink_queues').all() as Array<{ guild_id: string }>;
+  assert.deepEqual(afterDeleteRows.map((r) => r.guild_id), ['g-wb-2']);
+
+  // Timer auto-flush also persists without explicit flush()
+  await store.set('g-wb-3', JSON.stringify({ current: null, previous: [], tracks: [] }));
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const afterTimerRows = db
+    .prepare('SELECT guild_id FROM lavalink_queues ORDER BY guild_id')
+    .all() as Array<{ guild_id: string }>;
+  assert.deepEqual(afterTimerRows.map((r) => r.guild_id), ['g-wb-2', 'g-wb-3']);
+
+  db.close();
+});

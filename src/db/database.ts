@@ -47,7 +47,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
   }
 
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA_SQL);
   return db;
 }

@@ -1261,3 +1261,81 @@ test('/config enforces ManageGuild, clears optional fields, and supports bot-con
     close();
   }
 });
+
+test('/play starts musicService.play concurrently without waiting for deferReply to resolve first', async () => {
+  const fake = makeFakeMusicService();
+  const { context, close } = makeTestContext(fake.service);
+  try {
+    const vc = makeVoiceChannel({ id: 'vc-1', humanCount: 1, includeBot: true });
+    const mock = makeInteraction({
+      memberVoiceChannel: vc,
+      strings: { busca: 'tempo perdido' },
+    });
+
+    const timeline: string[] = [];
+    let releaseDefer!: () => void;
+    let releasePlay!: () => void;
+
+    mock.interaction.deferReply = () =>
+      new Promise<void>((resolve) => {
+        timeline.push('defer:start');
+        releaseDefer = () => {
+          timeline.push('defer:end');
+          resolve();
+        };
+      }) as never;
+
+    fake.service.play = () =>
+      new Promise((resolve) => {
+        timeline.push('play:start');
+        releasePlay = () => {
+          timeline.push('play:end');
+          resolve({
+            ok: true,
+            isPlaylist: false,
+            playlistName: null,
+            tracks: [],
+            firstTrack: {
+              info: {
+                title: 'Tempo Perdido',
+                author: 'Legião Urbana',
+                duration: 300_000,
+                uri: null,
+                artworkUrl: null,
+                isStream: false,
+              },
+            },
+            addedCount: 1,
+            truncatedCount: 0,
+            startedImmediately: true,
+            duplicateInQueue: false,
+            message: 'Tocando agora',
+          });
+        };
+      });
+
+    const origEditReply = mock.interaction.editReply;
+    mock.interaction.editReply = async (payload: unknown) => {
+      timeline.push('editReply');
+      return origEditReply(payload as never);
+    };
+
+    const execPromise = commandsByName.get('play')!.execute(mock.interaction, context);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Both deferReply and play must already have started before deferReply resolves
+    assert.deepEqual(timeline, ['defer:start', 'play:start']);
+
+    releasePlay();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // editReply must wait until deferReply also resolves
+    assert.deepEqual(timeline, ['defer:start', 'play:start', 'play:end']);
+
+    releaseDefer();
+    await execPromise;
+    assert.deepEqual(timeline, ['defer:start', 'play:start', 'play:end', 'defer:end', 'editReply']);
+    assert.equal(mock.edits.length, 1);
+  } finally {
+    close();
+  }
+});

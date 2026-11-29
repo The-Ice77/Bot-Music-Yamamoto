@@ -29,9 +29,8 @@ export const playCommand: SlashCommand = {
 
     const query = interaction.options.getString('busca', true);
     const playNext = interaction.options.getBoolean('proxima') ?? false;
-    await interaction.deferReply();
-
-    const result = await context.musicService.play({
+    const deferPromise = interaction.deferReply();
+    const playPromise = context.musicService.play({
       guildId: guard.guildId,
       voiceChannelId: guard.voiceChannelId,
       textChannelId: interaction.channelId,
@@ -39,6 +38,16 @@ export const playCommand: SlashCommand = {
       requester: interaction.user,
       playNext,
     });
+
+    const [deferOutcome, playOutcome] = await Promise.allSettled([deferPromise, playPromise]);
+    if (deferOutcome.status === 'rejected') {
+      throw deferOutcome.reason;
+    }
+    if (playOutcome.status === 'rejected') {
+      throw playOutcome.reason;
+    }
+
+    const result = playOutcome.value;
 
     if (!result.ok) {
       await interaction.editReply({ content: `❌ ${result.message}` });

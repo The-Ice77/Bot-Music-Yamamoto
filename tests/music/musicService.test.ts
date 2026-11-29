@@ -1434,3 +1434,339 @@ test('handleFreshNodeSession preserves active sessions and queues for guilds wit
   await service.shutdownGracefully();
   db.close();
 });
+
+test('play overlaps voice pre-connect with slow search and cleans up speculative player only when appropriate', async () => {
+  const { db, settingsRepo, gateway, service } = createHarness();
+
+  // 1. Pre-connect runs concurrently while search is still pending
+  const events: string[] = [];
+  const origCreatePlayer = gateway.createPlayer.bind(gateway);
+  gateway.createPlayer = async (options) => {
+    events.push(`createPlayer:${options.guildId}`);
+    return origCreatePlayer(options);
+  };
+
+  let releaseSearch!: (res: GatewaySearchResult) => void;
+  gateway.searchHandler = () =>
+    new Promise((resolve) => {
+      events.push('search:start');
+      releaseSearch = (res) => {
+        events.push('search:end');
+        resolve(res);
+      };
+    });
+
+  const playPromise = service.play({
+    guildId: 'g-parallel',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    query: 'https://www.youtube.com/watch?v=parallel1',
+    requester: { id: 'u1' },
+  });
+  await delay(10);
+
+  assert.equal(events.includes('search:start'), true);
+  assert.equal(events.includes('createPlayer:g-parallel'), true);
+  assert.equal(gateway.getPlayer('g-parallel')?.connected, true);
+
+  releaseSearch({
+    loadType: 'track',
+    tracks: [makeTrack('parallel1')],
+    playlist: null,
+    exception: null,
+  });
+  const okRes = await playPromise;
+  assert.equal(okRes.ok, true);
+  assert.equal(gateway.getPlayer('g-parallel')?.playing, true);
+
+  // 2. Empty/failed search disconnects speculatively created idle non-24/7 player
+  gateway.searchHandler = () => ({
+    loadType: 'empty',
+    tracks: [],
+    playlist: null,
+    exception: null,
+  });
+  const emptyRes = await service.play({
+    guildId: 'g-spec-empty',
+    voiceChannelId: 'vc-2',
+    textChannelId: 'tc-2',
+    query: 'musica inexistente xyz',
+    requester: { id: 'u1' },
+  });
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.reason, 'NOT_FOUND');
+  assert.equal(gateway.getPlayer('g-spec-empty'), null);
+  assert.ok(
+    gateway.destroyCalls.some((c) => c.guildId === 'g-spec-empty' && c.reason === 'searchFailed'),
+  );
+
+  // 3. Failed search preserves speculatively connected 24/7 guild player
+  settingsRepo.update('g-spec-247', { alwaysOn247: true });
+  gateway.searchHandler = () => ({
+    loadType: 'error',
+    tracks: [],
+    playlist: null,
+    exception: { message: 'boom' },
+  });
+  const err247 = await service.play({
+    guildId: 'g-spec-247',
+    voiceChannelId: 'vc-247',
+    textChannelId: 'tc-247',
+    query: 'erro 247',
+    requester: { id: 'u1' },
+  });
+  assert.equal(err247.ok, false);
+  assert.notEqual(gateway.getPlayer('g-spec-247'), null);
+
+  // 4. Concurrent failing search does not tear down player if sibling play succeeded
+  let releaseFail!: (res: GatewaySearchResult) => void;
+  let releaseWin!: (res: GatewaySearchResult) => void;
+  gateway.searchHandler = (q) => {
+    if (q.query === 'will-fail') {
+      return new Promise((resolve) => {
+        releaseFail = resolve;
+      });
+    }
+    return new Promise((resolve) => {
+      releaseWin = resolve;
+    });
+  };
+  const failPlay = service.play({
+    guildId: 'g-concurrent-mix',
+    voiceChannelId: 'vc-m',
+    textChannelId: 'tc-m',
+    query: 'will-fail',
+    requester: { id: 'u1' },
+  });
+  const winPlay = service.play({
+    guildId: 'g-concurrent-mix',
+    voiceChannelId: 'vc-m',
+    textChannelId: 'tc-m',
+    query: 'will-win',
+    requester: { id: 'u2' },
+  });
+  await delay(10);
+  releaseWin({
+    loadType: 'track',
+    tracks: [makeTrack('winner')],
+    playlist: null,
+    exception: null,
+  });
+  const winOut = await winPlay;
+  assert.equal(winOut.ok, true);
+
+  releaseFail({ loadType: 'empty', tracks: [], playlist: null, exception: null });
+  const failOut = await failPlay;
+  assert.equal(failOut.ok, false);
+  assert.equal(gateway.getPlayer('g-concurrent-mix')?.playing, true);
+
+  await service.shutdownGracefully();
+  db.close();
+});
+
+test('play uses SearchCache for repeat queries, updates requester, and invalidates on track error', async () => {
+  const { db, gateway, service } = createHarness();
+  let searchSeq = 0;
+  gateway.searchHandler = () => {
+    searchSeq += 1;
+    return {
+      loadType: 'search',
+      tracks: [makeTrack(`cached-${searchSeq}`, 'Hit Song')],
+      playlist: null,
+      exception: null,
+    };
+  };
+
+  const r1 = await service.play({
+    guildId: 'g1',
+    voiceChannelId: 'vc1',
+    textChannelId: 'tc1',
+    query: 'Hit Song',
+    requester: { id: 'user-a', tag: 'A#1' },
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(gateway.searchCalls.length, 1);
+
+  const r2 = await service.play({
+    guildId: 'g2',
+    voiceChannelId: 'vc2',
+    textChannelId: 'tc2',
+    query: '  hit   song  ',
+    requester: { id: 'user-b', tag: 'B#2' },
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(gateway.searchCalls.length, 1);
+  if (r2.ok) {
+    assert.deepEqual(r2.firstTrack.requester, { id: 'user-b', tag: 'B#2' });
+    assert.equal(r2.firstTrack.info.identifier, 'cached-1');
+  }
+
+  // Track failure invalidates cached track so next search hits Lavalink again
+  const p1 = gateway.getPlayer('g1')!;
+  await service.handleTrackError('g1', p1.current, 'stream 403');
+
+  const r3 = await service.play({
+    guildId: 'g3',
+    voiceChannelId: 'vc3',
+    textChannelId: 'tc3',
+    query: 'hit song',
+    requester: { id: 'user-c', tag: 'C#3' },
+  });
+  assert.equal(r3.ok, true);
+  assert.equal(gateway.searchCalls.length, 2);
+  if (r3.ok) {
+    assert.equal(r3.firstTrack.info.identifier, 'cached-2');
+  }
+
+  await service.shutdownGracefully();
+  db.close();
+});
+
+test('MusicService pre-resolves upcoming Spotify tracks in background across queue changes', async () => {
+  const { db, gateway, service } = createHarness();
+
+  const ytNow = makeTrack('yt-now', 'Current Song');
+  const ytNonMirror = makeTrack('yt-next', 'Normal YT');
+  const spQueued: GatewayTrack = {
+    encoded: 'sp-enc-1',
+    info: {
+      identifier: 'sp-id-1',
+      title: 'Spotify Queued',
+      author: 'Artist SP',
+      duration: 210_000,
+      uri: 'https://open.spotify.com/track/sp1',
+      artworkUrl: 'https://img.example.com/sp1.jpg',
+      isStream: false,
+      sourceName: 'spotify',
+      isrc: 'BRPRE2600001',
+    },
+    requester: { id: 'u1' },
+  };
+  const ytResolved: GatewayTrack = {
+    encoded: 'yt-resolved-enc-1',
+    info: {
+      identifier: 'yt-res-1',
+      title: 'Spotify Queued (Audio)',
+      author: 'Artist SP - Topic',
+      duration: 211_000,
+      uri: 'https://music.youtube.com/watch?v=ytres1',
+      artworkUrl: null,
+      isStream: false,
+      sourceName: 'youtube',
+      isrc: null,
+    },
+    requester: { id: 'u1' },
+  };
+
+  gateway.searchHandler = (q) => {
+    if (q.query === 'https://www.youtube.com/watch?v=now') {
+      return { loadType: 'track', tracks: [ytNow], playlist: null, exception: null };
+    }
+    if (q.query === 'https://www.youtube.com/watch?v=next') {
+      return { loadType: 'track', tracks: [ytNonMirror], playlist: null, exception: null };
+    }
+    if (q.query === 'https://open.spotify.com/track/sp1') {
+      return { loadType: 'track', tracks: [spQueued], playlist: null, exception: null };
+    }
+    if (q.query === '"BRPRE2600001"') {
+      return { loadType: 'search', tracks: [ytResolved], playlist: null, exception: null };
+    }
+    return { loadType: 'empty', tracks: [], playlist: null, exception: null };
+  };
+
+  await service.play({
+    guildId: 'g-pre',
+    voiceChannelId: 'vc1',
+    textChannelId: 'tc1',
+    query: 'https://www.youtube.com/watch?v=now',
+    requester: { id: 'u1' },
+  });
+  await service.play({
+    guildId: 'g-pre',
+    voiceChannelId: 'vc1',
+    textChannelId: 'tc1',
+    query: 'https://www.youtube.com/watch?v=next',
+    requester: { id: 'u1' },
+  });
+
+  // Enqueue Spotify track with playNext=true so it moves to index 0 and triggers background pre-resolve
+  await service.play({
+    guildId: 'g-pre',
+    voiceChannelId: 'vc1',
+    textChannelId: 'tc1',
+    query: 'https://open.spotify.com/track/sp1',
+    requester: { id: 'u1' },
+    playNext: true,
+  });
+
+  await delay(25);
+  const player = gateway.getPlayer('g-pre')!;
+  assert.equal(player.tracks[0].encoded, 'yt-resolved-enc-1');
+  assert.equal(player.tracks[0].preResolved, true);
+  assert.equal(player.tracks[0].info.title, 'Spotify Queued');
+
+  await service.shutdownGracefully();
+  db.close();
+});
+
+test('handleTrackStart sends new panel concurrently with slow old-panel disable and shutdownGracefully flushes queueStore', async () => {
+  const { db, queueStore, gateway, messenger, service } = createHarness();
+  const player = await gateway.createPlayer({
+    guildId: 'g-panel',
+    voiceChannelId: 'vc1',
+    textChannelId: 'tc1',
+    volume: 80,
+  });
+  await player.connect();
+  player.current = makeTrack('t1');
+  player.playing = true;
+
+  await service.handleTrackStart('g-panel', player.current);
+  assert.equal(messenger.sentPanels.length, 1);
+  const oldPanelId = messenger.sentPanels[0].ref.messageId;
+
+  const timeline: string[] = [];
+  let releaseOldDisable!: () => void;
+  messenger.messageStore.set(oldPanelId, {
+    components: [buildControlButtons({ paused: false, repeatMode: 'off' })],
+    edit: () =>
+      new Promise<void>((resolve) => {
+        timeline.push('oldDisable:start');
+        releaseOldDisable = () => {
+          timeline.push('oldDisable:end');
+          messenger.disabledMessages.push(oldPanelId);
+          resolve();
+        };
+      }),
+  });
+
+  const origSendPanel = messenger.sendNowPlayingPanel.bind(messenger);
+  messenger.sendNowPlayingPanel = async (channelId, payload) => {
+    timeline.push('newPanel:send');
+    return origSendPanel(channelId, payload);
+  };
+
+  const trackStartPromise = service.handleTrackStart('g-panel', makeTrack('t2'));
+  await delay(10);
+
+  // New panel must already have been sent concurrently before the slow old-panel edit finishes
+  assert.equal(timeline.includes('oldDisable:start'), true);
+  assert.equal(timeline.includes('newPanel:send'), true);
+  assert.equal(timeline.includes('oldDisable:end'), false);
+  assert.equal(messenger.sentPanels.length, 2);
+
+  releaseOldDisable();
+  await trackStartPromise;
+  assert.equal(timeline.at(-1), 'oldDisable:end');
+  assert.deepEqual(messenger.disabledMessages, [oldPanelId]);
+
+  // shutdownGracefully flushes buffered queue writes to SQLite
+  await queueStore.set('g-flush', JSON.stringify({ current: null, previous: [], tracks: [] }));
+  await service.shutdownGracefully();
+  const rows = db.prepare('SELECT guild_id FROM lavalink_queues WHERE guild_id = ?').all('g-flush') as Array<{
+    guild_id: string;
+  }>;
+  assert.equal(rows.length, 1);
+
+  db.close();
+});

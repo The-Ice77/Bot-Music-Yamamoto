@@ -133,6 +133,31 @@ function isNodeReady(node: LavalinkNode | null | undefined): boolean {
   return Boolean(node && node.connected && node.sessionId && node.info);
 }
 
+function finiteNonNegative(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Computes a health/latency penalty score for a ready Lavalink node (lower is better).
+ */
+export function scoreLavalinkNode(node: LavalinkNode): number {
+  const ping = finiteNonNegative(node.heartBeatPing);
+  const lavalinkLoad = finiteNonNegative(node.stats?.cpu?.lavalinkLoad);
+  const systemLoad = finiteNonNegative(node.stats?.cpu?.systemLoad);
+  const frameDeficit = finiteNonNegative(node.stats?.frameStats?.deficit);
+  const playingPlayers = finiteNonNegative(node.stats?.playingPlayers);
+  const overloadPenalty = lavalinkLoad >= 0.85 || systemLoad >= 0.9 ? 1000 : 0;
+
+  return (
+    ping +
+    lavalinkLoad * 500 +
+    systemLoad * 200 +
+    frameDeficit * 2 +
+    playingPlayers * 2 +
+    overloadPenalty
+  );
+}
+
 /**
  * Creates a `LavalinkManager` configured for SQLite queue/session persistence,
  * `ytmsearch` fallback, and `MusicService`-owned disconnect/circuit-breaker lifecycles.
@@ -212,6 +237,9 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
     };
 
     return {
+      get nodeId() {
+        return player.node?.id ?? null;
+      },
       get guildId() {
         return player.guildId;
       },
@@ -257,6 +285,50 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
         if (skipTo === 1 && pendingAutoAdvance.delete(player.guildId)) {
           return player;
         }
+
+        await ensurePlayerOnReadyNode(player);
+
+        if ((player.playing || player.queue.current) && skipTo >= 1 && typeof player.play === 'function') {
+          if (!player.queue.tracks.length || skipTo > player.queue.tracks.length) {
+            if (throwError) {
+              throw new RangeError("Can't skip more than the queue size");
+            }
+            return player;
+          }
+
+          const previousCurrent = player.queue.current;
+          if (skipTo > 1) {
+            player.queue.tracks.splice(0, skipTo - 1);
+          }
+
+          if (previousCurrent) {
+            const isPreviousTrackMarker = Boolean(
+              (previousCurrent as { pluginInfo?: { clientData?: { previousTrack?: boolean } } })
+                .pluginInfo?.clientData?.previousTrack,
+            );
+            if (!isPreviousTrackMarker) {
+              player.queue.previous.unshift(previousCurrent);
+              const maxPreviousTracks = player.queue.options?.maxPreviousTracks ?? 25;
+              if (player.queue.previous.length > maxPreviousTracks) {
+                player.queue.previous.splice(maxPreviousTracks);
+              }
+            }
+            if (player.repeatMode === 'queue') {
+              player.queue.tracks.push(previousCurrent);
+            }
+          }
+
+          const nextTrack = player.queue.tracks.shift();
+          if (nextTrack) {
+            await player.play({
+              clientTrack: nextTrack,
+              noReplace: false,
+              paused: false,
+            });
+            return player;
+          }
+        }
+
         return player.skip(skipTo, throwError);
       },
       stopPlaying: (clearQueue = true, executeAutoplay = false) => {
@@ -270,12 +342,21 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
   }
 
   function findConnectedNode(): LavalinkNode | null {
+    let bestNode: LavalinkNode | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+
     for (const node of lavalink.nodeManager.nodes.values()) {
-      if (isNodeReady(node)) {
-        return node;
+      if (!isNodeReady(node)) {
+        continue;
+      }
+      const score = scoreLavalinkNode(node);
+      if (score < bestScore) {
+        bestScore = score;
+        bestNode = node;
       }
     }
-    return null;
+
+    return bestNode;
   }
 
   async function ensurePlayerOnReadyNode(player: Player): Promise<void> {
@@ -624,6 +705,10 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
       safeAsync('trackStart', () =>
         musicService.handleTrackStart(player.guildId, toGatewayTrack(track)),
       );
+    });
+
+    lavalink.on('trackEnd', (player, _track, payload) => {
+      musicService.handleTrackEnd?.(player.guildId, payload?.reason);
     });
 
     lavalink.on('trackError', (player, track, payload) => {
