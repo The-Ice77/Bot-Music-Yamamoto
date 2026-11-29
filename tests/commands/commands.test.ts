@@ -130,6 +130,8 @@ interface InteractionMockOptions {
 function makeInteraction(opts: InteractionMockOptions = {}) {
   const replies: Array<Record<string, unknown>> = [];
   const edits: Array<Record<string, unknown>> = [];
+  const followUps: Array<Record<string, unknown>> = [];
+  const deleteReplies: number[] = [];
   const messageEdits: Array<Record<string, unknown>> = [];
   const collectorOptionsList: Array<Record<string, unknown>> = [];
   let deferred = false;
@@ -257,6 +259,15 @@ function makeInteraction(opts: InteractionMockOptions = {}) {
       edits.push(normalized);
       return messageObj;
     },
+    followUp: async (payload: Record<string, unknown> | string) => {
+      replied = true;
+      const normalized = typeof payload === 'string' ? { content: payload } : payload;
+      followUps.push(normalized);
+      return messageObj;
+    },
+    deleteReply: async () => {
+      deleteReplies.push(deleteReplies.length + 1);
+    },
     fetchReply: async () => messageObj,
   };
 
@@ -264,6 +275,8 @@ function makeInteraction(opts: InteractionMockOptions = {}) {
     interaction: interaction as unknown as ChatInputCommandInteraction,
     replies,
     edits,
+    followUps,
+    deleteReplies,
     messageEdits,
     collectorOptionsList,
     getCollector: () => lastCollector,
@@ -700,7 +713,7 @@ test('enforceCommandGuards enforces canControlPlayer on all 10 control commands 
     await commandsByName.get('play')!.execute(playMock.interaction, context);
     assert.equal(playMock.edits.length, 1);
 
-    // Lone human in channel CAN run control command even without DJ role
+    // Lone human in channel CAN run control command even without DJ role (deferred public editReply)
     const loneVc = makeVoiceChannel({ id: 'vc-1', humanCount: 1, includeBot: true });
     const lonePause = makeInteraction({
       memberVoiceChannel: loneVc,
@@ -709,10 +722,10 @@ test('enforceCommandGuards enforces canControlPlayer on all 10 control commands 
       memberPerms: [],
     });
     await commandsByName.get('pause')!.execute(lonePause.interaction, context);
-    assert.equal(lonePause.replies.length, 1);
-    assert.equal(isEphemeral(lonePause.replies[0]), false);
+    assert.equal(lonePause.edits.length, 1);
+    assert.equal(isEphemeral(lonePause.edits[0]), false);
 
-    // Member with DJ role CAN run control command in crowded channel
+    // Member with DJ role CAN run control command in crowded channel (deferred public editReply)
     const djSkip = makeInteraction({
       memberVoiceChannel: sharedVc,
       botVoiceChannel: sharedVc,
@@ -720,8 +733,8 @@ test('enforceCommandGuards enforces canControlPlayer on all 10 control commands 
       memberPerms: [],
     });
     await commandsByName.get('skip')!.execute(djSkip.interaction, context);
-    assert.equal(djSkip.replies.length, 1);
-    assert.equal(isEphemeral(djSkip.replies[0]), false);
+    assert.equal(djSkip.edits.length, 1);
+    assert.equal(isEphemeral(djSkip.edits[0]), false);
   } finally {
     close();
   }
@@ -1165,7 +1178,7 @@ test('music commands forward arguments, render clean embeds on success, and repl
     assert.match(playNextEmbed.title ?? '', /Próxima da Fila/i);
     assert.match(playNextEmbed.description ?? '', /já estava na fila/i);
 
-    // Service errors reply ephemerally
+    // Service errors on deferred commands clean up public defer and follow up ephemerally
     fake.service.pause = async () => ({
       ok: false,
       reason: 'ALREADY_PAUSED',
@@ -1173,8 +1186,10 @@ test('music commands forward arguments, render clean embeds on success, and repl
     });
     const pauseFail = makeInteraction({ memberVoiceChannel: vc, botVoiceChannel: vc });
     await commandsByName.get('pause')!.execute(pauseFail.interaction, context);
-    assert.equal(isEphemeral(pauseFail.replies[0]), true);
-    assert.match(String(pauseFail.replies[0].content), /já está pausada/i);
+    assert.equal(pauseFail.deleteReplies.length, 1);
+    assert.equal(pauseFail.followUps.length, 1);
+    assert.equal(isEphemeral(pauseFail.followUps[0]), true);
+    assert.match(String(pauseFail.followUps[0].content), /já está pausada/i);
 
     // /play handles playlist and failure
     fake.service.play = async () => ({
@@ -1335,6 +1350,85 @@ test('/play starts musicService.play concurrently without waiting for deferReply
     await execPromise;
     assert.deepEqual(timeline, ['defer:start', 'play:start', 'play:end', 'defer:end', 'editReply']);
     assert.equal(mock.edits.length, 1);
+  } finally {
+    close();
+  }
+});
+
+test('/stop, /skip, /pause, /resume, and /volume defer concurrently with slow musicService calls', async () => {
+  const fake = makeFakeMusicService();
+  const { context, close } = makeTestContext(fake.service);
+  try {
+    const vc = makeVoiceChannel({ id: 'vc-1', humanCount: 1, includeBot: true });
+
+    const cases = [
+      { name: 'stop', method: 'stop' as const, result: { ok: true, disconnected: true, message: 'ok' } },
+      {
+        name: 'skip',
+        method: 'skip' as const,
+        result: { ok: true, skippedTitle: 'T1', endedQueue: false, message: 'ok' },
+      },
+      { name: 'pause', method: 'pause' as const, result: { ok: true, paused: true, message: 'ok' } },
+      { name: 'resume', method: 'resume' as const, result: { ok: true, paused: false, message: 'ok' } },
+      {
+        name: 'volume',
+        method: 'setVolume' as const,
+        integers: { nivel: 75 },
+        result: { ok: true, volume: 75, message: 'ok' },
+      },
+    ];
+
+    for (const c of cases) {
+      const timeline: string[] = [];
+      let releaseDefer!: () => void;
+      let releaseAction!: () => void;
+
+      const mock = makeInteraction({
+        memberVoiceChannel: vc,
+        botVoiceChannel: vc,
+        integers: c.integers,
+      });
+
+      const origDeferReply = mock.interaction.deferReply.bind(mock.interaction);
+      mock.interaction.deferReply = () =>
+        new Promise<void>((resolve) => {
+          timeline.push('defer:start');
+          releaseDefer = () => {
+            void origDeferReply().then(() => {
+              timeline.push('defer:end');
+              resolve();
+            });
+          };
+        }) as never;
+
+      (fake.service[c.method] as unknown as () => Promise<unknown>) = () =>
+        new Promise((resolve) => {
+          timeline.push('action:start');
+          releaseAction = () => {
+            timeline.push('action:end');
+            resolve(c.result);
+          };
+        });
+
+      const origEditReply = mock.interaction.editReply;
+      mock.interaction.editReply = async (payload: unknown) => {
+        timeline.push('editReply');
+        return origEditReply(payload as never);
+      };
+
+      const execPromise = commandsByName.get(c.name)!.execute(mock.interaction, context);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(timeline, ['defer:start', 'action:start'], `/${c.name} should start concurrently`);
+
+      releaseAction();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(timeline, ['defer:start', 'action:start', 'action:end']);
+
+      releaseDefer();
+      await execPromise;
+      assert.deepEqual(timeline, ['defer:start', 'action:start', 'action:end', 'defer:end', 'editReply']);
+      assert.equal(mock.edits.length, 1);
+    }
   } finally {
     close();
   }

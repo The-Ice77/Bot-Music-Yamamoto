@@ -1,5 +1,5 @@
 import { InteractionContextType, SlashCommandBuilder } from 'discord.js';
-import { enforceCommandGuards, replyActionResult } from './guards.js';
+import { enforceCommandGuards, replyActionResult, runDeferredCommandAction } from './guards.js';
 import type { SlashCommand } from './types.js';
 
 export const volumeCommand: SlashCommand = {
@@ -26,7 +26,9 @@ export const volumeCommand: SlashCommand = {
     }
 
     const level = interaction.options.getInteger('nivel', true);
-    const result = await context.musicService.setVolume(guard.guildId, level);
+    const result = await runDeferredCommandAction(interaction, () =>
+      context.musicService.setVolume(guard.guildId, level),
+    );
     await replyActionResult(interaction, '🔊 Volume Ajustado', result);
   },
 };

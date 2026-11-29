@@ -21,7 +21,9 @@ import {
 import { buildControlButtons, type EditablePanelMessage, type PanelMessageRef } from '../../src/music/playerPanel.ts';
 import {
   createLavalinkManager,
+  DEFAULT_NODE_RETRY_DELAY_MS,
   MAIN_NODE_ID,
+  MAX_NODE_RETRY_DELAY_MS,
   scoreLavalinkNode,
 } from '../../src/bot/createLavalinkManager.ts';
 
@@ -873,10 +875,17 @@ test('createLavalinkManager selects lowest-penalty ready node and keeps main on 
     node.info = { sourceManagers: ['youtube'] } as never;
   }
 
-  // Tie score -> keeps insertion order (main preferred)
+  // Equal measured pings still tie and keep insertion order (main preferred)
   Object.defineProperty(mainNode, 'heartBeatPing', { get: () => 50, configurable: true });
   Object.defineProperty(fallbackNode, 'heartBeatPing', { get: () => 50, configurable: true });
   assert.equal(scoreLavalinkNode(mainNode), scoreLavalinkNode(fallbackNode));
+
+  // Unmeasured (<=0) ping node does NOT outrank a healthy node with real measured ping
+  Object.defineProperty(mainNode, 'heartBeatPing', { get: () => 40, configurable: true });
+  Object.defineProperty(fallbackNode, 'heartBeatPing', { get: () => 0, configurable: true });
+  assert.ok(scoreLavalinkNode(mainNode) < scoreLavalinkNode(fallbackNode));
+  Object.defineProperty(mainNode, 'heartBeatPing', { get: () => 50, configurable: true });
+  Object.defineProperty(fallbackNode, 'heartBeatPing', { get: () => 50, configurable: true });
 
   const tiePlayer = bridge.gateway.createPlayer({
     guildId: 'g-tie',
@@ -1039,6 +1048,210 @@ test('createLavalinkManager forwards trackEnd event to MusicService.handleTrackE
   } as never);
 
   assert.deepEqual(ended, [{ guildId: 'g-end', reason: 'finished' }]);
+
+  db.close();
+});
+
+test('createLavalinkManager ignores stale post-close connect, clears node metadata on disconnect, applies exponential backoff, and penalizes flapping nodes', async () => {
+  const db = openDatabase(':memory:');
+  const sessionStore = new SessionStoreRepository(db);
+  const queueStore = new SqliteQueueStore(db);
+  const logger = makeSilentLogger();
+  const client = makeFakeClient();
+
+  const bridge = createLavalinkManager({
+    client,
+    env: makeEnv({
+      lavalinkNodes: [
+        { id: MAIN_NODE_ID, host: 'main.example', port: 443, password: 'p1', secure: true },
+        { id: 'fallback-2', host: 'flappy.example', port: 443, password: 'p2', secure: true },
+      ],
+    }),
+    queueStore,
+    sessionStore,
+    logger,
+  });
+
+  let rejoinCalls = 0;
+  bridge.bindEvents({
+    rejoin247Guilds: async () => {
+      rejoinCalls += 1;
+    },
+  } as unknown as MusicService);
+
+  const mainNode = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
+  const flappyNode = bridge.lavalink.nodeManager.getNode('fallback-2')!;
+
+  let flappyConnected = false;
+  Object.defineProperty(flappyNode, 'connected', {
+    get: () => flappyConnected,
+    configurable: true,
+  });
+  flappyNode.options.sessionId = 'old-flappy-sess';
+  flappyNode.sessionId = 'old-flappy-sess';
+  flappyNode.info = { sourceManagers: ['youtube'] } as never;
+
+  // Stale connect emitted after socket already closed -> ignored, clears info, does not trigger rejoin247
+  bridge.lavalink.nodeManager.emit('connect', flappyNode);
+  await delay(10);
+  assert.equal(rejoinCalls, 0);
+  assert.equal(flappyNode.info, null);
+
+  // Rapid disconnects clear info/sessionId and apply exponential backoff (5s -> 10s -> 20s ... <= 120s)
+  bridge.lavalink.nodeManager.emit('disconnect', flappyNode, {
+    code: 1006,
+    reason: 'Socket got terminated due to no ping connection',
+  });
+  assert.equal(flappyNode.info, null);
+  assert.equal(flappyNode.sessionId, null);
+  assert.equal(flappyNode.options.retryDelay, DEFAULT_NODE_RETRY_DELAY_MS);
+  assert.equal(flappyNode.options.sessionId, 'old-flappy-sess');
+
+  flappyConnected = true;
+  bridge.lavalink.nodeManager.emit('connect', flappyNode);
+  await delay(10);
+  assert.equal(rejoinCalls, 1);
+
+  flappyConnected = false;
+  flappyNode.info = { sourceManagers: ['youtube'] } as never;
+  flappyNode.sessionId = 'sess-2';
+  bridge.lavalink.nodeManager.emit('disconnect', flappyNode, {
+    code: 1006,
+    reason: 'Socket got terminated due to no ping connection',
+  });
+  assert.equal(flappyNode.options.retryDelay, DEFAULT_NODE_RETRY_DELAY_MS * 2);
+
+  // 3rd rapid disconnect clears stale options.sessionId (when no player uses node) and bumps delay to 20s
+  bridge.lavalink.nodeManager.emit('disconnect', flappyNode, {
+    code: 1006,
+    reason: 'Socket got terminated due to no ping connection',
+  });
+  assert.equal(flappyNode.options.retryDelay, DEFAULT_NODE_RETRY_DELAY_MS * 4);
+  assert.equal(flappyNode.options.sessionId, undefined);
+
+  // Many rapid disconnects cap retryDelay at MAX_NODE_RETRY_DELAY_MS
+  for (let i = 0; i < 8; i += 1) {
+    bridge.lavalink.nodeManager.emit('disconnect', flappyNode, { code: 1006, reason: 'drop' });
+  }
+  assert.equal(flappyNode.options.retryDelay, MAX_NODE_RETRY_DELAY_MS);
+
+  // Even when flappyNode briefly reports connected+sessionId+info, its rapidDisconnectStreak penalty keeps mainNode selected
+  Object.defineProperty(mainNode, 'connected', { get: () => true, configurable: true });
+  mainNode.sessionId = 'main-sess';
+  mainNode.info = { sourceManagers: ['youtube'] } as never;
+  Object.defineProperty(mainNode, 'heartBeatPing', { get: () => 120, configurable: true });
+
+  flappyConnected = true;
+  flappyNode.sessionId = 'flappy-temp';
+  flappyNode.info = { sourceManagers: ['youtube'] } as never;
+  Object.defineProperty(flappyNode, 'heartBeatPing', { get: () => 0, configurable: true });
+
+  const player = bridge.gateway.createPlayer({
+    guildId: 'g-score',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    volume: 80,
+  });
+  assert.equal(player.nodeId, MAIN_NODE_ID);
+
+  db.close();
+});
+
+test('wrappedPlayer rolls back state on REST error and gateway.destroyPlayer/stopPlaying clean local state even if node fails', async () => {
+  const db = openDatabase(':memory:');
+  const sessionStore = new SessionStoreRepository(db);
+  const queueStore = new SqliteQueueStore(db);
+  const logger = makeSilentLogger();
+  const sentShardPayloads: Array<{ guildId: string; payload: unknown }> = [];
+  const guildsCache = new Map<string, unknown>([
+    [
+      'g-err',
+      {
+        id: 'g-err',
+        members: { me: { voice: { channelId: 'vc-1' } } },
+        shard: {
+          send: (payload: unknown) => {
+            sentShardPayloads.push({ guildId: 'g-err', payload });
+          },
+        },
+      },
+    ],
+  ]);
+  const client = makeFakeClient({ guildsCache });
+
+  const bridge = createLavalinkManager({
+    client,
+    env: makeEnv(),
+    queueStore,
+    sessionStore,
+    logger,
+  });
+
+  const node = bridge.lavalink.nodeManager.getNode(MAIN_NODE_ID)!;
+  Object.defineProperty(node, 'connected', { get: () => true, configurable: true });
+  node.sessionId = 'sess-err';
+  node.info = { sourceManagers: ['youtube'] } as never;
+
+  const wrapped = bridge.gateway.createPlayer({
+    guildId: 'g-err',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    volume: 80,
+  });
+  const raw = bridge.lavalink.getPlayer('g-err')!;
+  raw.connected = true;
+  raw.playing = true;
+  raw.paused = false;
+
+  const t1 = makeBuiltTrack(bridge, '1');
+  const t2 = makeBuiltTrack(bridge, '2');
+  raw.queue.current = t1;
+  raw.queue.tracks.push(t2);
+
+  // Simulated REST failures inside node.updatePlayer
+  node.updatePlayer = async () => {
+    throw new Error('Lavalink REST timeout');
+  };
+
+  await assert.rejects(() => wrapped.pause(), /Lavalink REST timeout/);
+  assert.equal(raw.paused, false);
+  assert.equal(raw.playing, true);
+
+  await assert.rejects(() => wrapped.setVolume(30), /Lavalink REST timeout/);
+  assert.equal(raw.volume, 80);
+
+  await assert.rejects(() => wrapped.skip(1), /Lavalink REST timeout/);
+  assert.equal(raw.queue.current?.info.identifier, '1');
+  assert.deepEqual(
+    raw.queue.tracks.map((t) => t.info.identifier),
+    ['2'],
+  );
+  assert.equal(raw.queue.previous.length, 0);
+
+  // stopPlaying degrades safely when REST fails and always clears local current/playing/paused
+  raw.paused = true;
+  await wrapped.stopPlaying(true, false);
+  assert.equal(raw.queue.current, null);
+  assert.equal(raw.playing, false);
+  assert.equal(raw.paused, false);
+  assert.equal(raw.queue.tracks.length, 0);
+
+  // destroyPlayer catches remote DELETE error, sends Discord voice disconnect op:4, and removes local player + queue
+  await queueStore.set('g-err', JSON.stringify({ current: null, tracks: [t2], previous: [] }));
+  raw.disconnect = async () => {
+    throw new Error('disconnect failed');
+  };
+  assert.equal(bridge.gateway.isBotInVoiceChannel?.('g-err'), true);
+  await bridge.gateway.destroyPlayer('g-err', 'stop');
+  assert.equal(bridge.gateway.getPlayer('g-err'), null);
+  assert.equal(await queueStore.get('g-err'), undefined);
+  assert.ok(
+    sentShardPayloads.some(
+      (entry) =>
+        (entry.payload as { op?: number; d?: { channel_id?: unknown } })?.op === 4 &&
+        (entry.payload as { d?: { channel_id?: unknown } })?.d?.channel_id === null,
+    ),
+  );
 
   db.close();
 });

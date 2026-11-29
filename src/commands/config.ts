@@ -16,6 +16,7 @@ import {
   formatMissingVoicePermissionsMessage,
   replyEphemeral,
   resolveVoiceChannel,
+  runDeferredCommandAction,
 } from './guards.js';
 import type { CommandContext, SlashCommand } from './types.js';
 
@@ -113,10 +114,8 @@ async function handleModo247(
     textChannelId247: interaction.channelId,
   });
 
-  const connectResult = await context.musicService.ensureConnected247(
-    guildId,
-    targetChannelId,
-    interaction.channelId,
+  const connectResult = await runDeferredCommandAction(interaction, () =>
+    context.musicService.ensureConnected247(guildId, targetChannelId, interaction.channelId),
   );
 
   if (!connectResult.ok) {
@@ -127,14 +126,16 @@ async function handleModo247(
     return;
   }
 
-  await interaction.reply({
-    embeds: [
-      buildStatusEmbed(
-        '🌙 Modo 24/7 Ativado',
-        `Modo 24/7 **ativado** para o canal <#${targetChannelId}>.`,
-      ),
-    ],
-  });
+  const embed = buildStatusEmbed(
+    '🌙 Modo 24/7 Ativado',
+    `Modo 24/7 **ativado** para o canal <#${targetChannelId}>.`,
+  );
+  if ((interaction.deferred || interaction.replied) && typeof interaction.editReply === 'function') {
+    await interaction.editReply({ embeds: [embed] });
+    return;
+  }
+
+  await interaction.reply({ embeds: [embed] });
 }
 
 export const configCommand: SlashCommand = {

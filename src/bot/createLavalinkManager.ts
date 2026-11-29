@@ -28,12 +28,25 @@ import { countHumansInVoiceChannel } from './voiceStateHandler.js';
 
 export const MAIN_NODE_ID = 'main';
 export const DEFAULT_NODE_RETRY_AMOUNT = 1_000_000;
+export const DEFAULT_NODE_RETRY_DELAY_MS = 5_000;
+export const MAX_NODE_RETRY_DELAY_MS = 120_000;
+export const NODE_STABILITY_WINDOW_MS = 30_000;
+export const UNMEASURED_NODE_PING_MS = 150;
+export const RAPID_DISCONNECT_SCORE_PENALTY = 500;
 export const DEFAULT_NODE_REQUEST_TIMEOUT_MS = 20_000;
 export const DEFAULT_NODE_HEARTBEAT_INTERVAL_MS = 45_000;
 
 const SPOTIFY_URI_PATTERN = /^spotify:(track|album|playlist|artist):([A-Za-z0-9_-]+)$/i;
 const DISCORD_NOT_FOUND_OR_FORBIDDEN = new Set([10003, 10004]);
 const DISCORD_MISSING_PERMS = new Set([50001, 50013]);
+const DELIBERATE_DISCONNECT_REASONS = new Set([
+  'SIGINT',
+  'SIGTERM',
+  'manual',
+  'startup_failure',
+  'Node-Destroy',
+  'Node-Disconnect',
+]);
 
 export interface CreateLavalinkManagerDeps {
   client: Client;
@@ -139,14 +152,21 @@ function finiteNonNegative(value: number | null | undefined): number {
 
 /**
  * Computes a health/latency penalty score for a ready Lavalink node (lower is better).
+ * Unmeasured heartbeat pings use `UNMEASURED_NODE_PING_MS` so newly opened/flapping nodes
+ * do not artificially outrank a healthy node with real measured ping.
  */
-export function scoreLavalinkNode(node: LavalinkNode): number {
-  const ping = finiteNonNegative(node.heartBeatPing);
+export function scoreLavalinkNode(node: LavalinkNode, rapidDisconnectStreak = 0): number {
+  const rawPing = node.heartBeatPing;
+  const ping =
+    typeof rawPing === 'number' && Number.isFinite(rawPing) && rawPing > 0
+      ? rawPing
+      : UNMEASURED_NODE_PING_MS;
   const lavalinkLoad = finiteNonNegative(node.stats?.cpu?.lavalinkLoad);
   const systemLoad = finiteNonNegative(node.stats?.cpu?.systemLoad);
   const frameDeficit = finiteNonNegative(node.stats?.frameStats?.deficit);
   const playingPlayers = finiteNonNegative(node.stats?.playingPlayers);
   const overloadPenalty = lavalinkLoad >= 0.85 || systemLoad >= 0.9 ? 1000 : 0;
+  const instabilityPenalty = Math.max(0, rapidDisconnectStreak) * RAPID_DISCONNECT_SCORE_PENALTY;
 
   return (
     ping +
@@ -154,8 +174,15 @@ export function scoreLavalinkNode(node: LavalinkNode): number {
     systemLoad * 200 +
     frameDeficit * 2 +
     playingPlayers * 2 +
-    overloadPenalty
+    overloadPenalty +
+    instabilityPenalty
   );
+}
+
+interface NodeHealthState {
+  rapidDisconnectStreak: number;
+  connectedAt: number | null;
+  stabilityTimer: NodeJS.Timeout | null;
 }
 
 /**
@@ -166,6 +193,40 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
   const nodeConfigs = resolveNodeConfigs(deps.env);
   const pendingAutoAdvance = new Map<string, GatewayTrack[]>();
   const resumedVoices = new Map<string, LavalinkPlayerVoice>();
+  const nodeHealth = new Map<string, NodeHealthState>();
+
+  function getNodeHealth(nodeId: string): NodeHealthState {
+    let state = nodeHealth.get(nodeId);
+    if (!state) {
+      state = { rapidDisconnectStreak: 0, connectedAt: null, stabilityTimer: null };
+      nodeHealth.set(nodeId, state);
+    }
+    return state;
+  }
+
+  function clearStabilityTimer(state: NodeHealthState): void {
+    if (state.stabilityTimer) {
+      clearTimeout(state.stabilityTimer);
+      state.stabilityTimer = null;
+    }
+  }
+
+  function resetNodeHealth(node: LavalinkNode, state: NodeHealthState): void {
+    state.rapidDisconnectStreak = 0;
+    node.options.retryDelay = DEFAULT_NODE_RETRY_DELAY_MS;
+  }
+
+  function sendVoiceDisconnectPacket(guildId: string): void {
+    deps.client.guilds.cache.get(guildId)?.shard?.send({
+      op: 4,
+      d: {
+        guild_id: guildId,
+        channel_id: null,
+        self_mute: false,
+        self_deaf: false,
+      },
+    });
+  }
 
   const lavalink = new LavalinkManager({
     nodes: nodeConfigs.map((nodeCfg) => ({
@@ -176,7 +237,7 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
       secure: nodeCfg.secure,
       sessionId: deps.sessionStore.getNodeSessionId(nodeCfg.id) ?? undefined,
       retryAmount: DEFAULT_NODE_RETRY_AMOUNT,
-      retryDelay: 5_000,
+      retryDelay: DEFAULT_NODE_RETRY_DELAY_MS,
       requestSignalTimeoutMS: DEFAULT_NODE_REQUEST_TIMEOUT_MS,
       heartBeatInterval: DEFAULT_NODE_HEARTBEAT_INTERVAL_MS,
       closeOnError: false,
@@ -279,8 +340,32 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
         await ensurePlayerOnReadyNode(player);
         return player.play();
       },
-      pause: () => player.pause(),
-      resume: () => player.resume(),
+      pause: async () => {
+        await ensurePlayerOnReadyNode(player);
+        const prevPaused = player.paused;
+        const prevPlaying = player.playing;
+        const prevLastPositionChange = player.lastPositionChange;
+        try {
+          return await player.pause();
+        } catch (error) {
+          player.paused = prevPaused;
+          player.playing = prevPlaying;
+          player.lastPositionChange = prevLastPositionChange;
+          throw error;
+        }
+      },
+      resume: async () => {
+        await ensurePlayerOnReadyNode(player);
+        const prevPaused = player.paused;
+        const prevPlaying = player.playing;
+        try {
+          return await player.resume();
+        } catch (error) {
+          player.paused = prevPaused;
+          player.playing = prevPlaying;
+          throw error;
+        }
+      },
       skip: async (skipTo = 1, throwError = true) => {
         if (skipTo === 1 && pendingAutoAdvance.delete(player.guildId)) {
           return player;
@@ -295,6 +380,10 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
             }
             return player;
           }
+
+          const prevCurrent = player.queue.current;
+          const prevTracks = [...player.queue.tracks];
+          const prevPrevious = [...player.queue.previous];
 
           const previousCurrent = player.queue.current;
           if (skipTo > 1) {
@@ -320,22 +409,58 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
 
           const nextTrack = player.queue.tracks.shift();
           if (nextTrack) {
-            await player.play({
-              clientTrack: nextTrack,
-              noReplace: false,
-              paused: false,
-            });
-            return player;
+            try {
+              await player.play({
+                clientTrack: nextTrack,
+                noReplace: false,
+                paused: false,
+              });
+              return player;
+            } catch (error) {
+              player.queue.current = prevCurrent;
+              player.queue.tracks.splice(0, player.queue.tracks.length, ...prevTracks);
+              player.queue.previous.splice(0, player.queue.previous.length, ...prevPrevious);
+              throw error;
+            }
           }
         }
 
         return player.skip(skipTo, throwError);
       },
-      stopPlaying: (clearQueue = true, executeAutoplay = false) => {
+      stopPlaying: async (clearQueue = true, executeAutoplay = false) => {
         pendingAutoAdvance.delete(player.guildId);
-        return player.stopPlaying(clearQueue, executeAutoplay);
+        await ensurePlayerOnReadyNode(player);
+        try {
+          return await player.stopPlaying(clearQueue, executeAutoplay);
+        } catch (error) {
+          deps.logger.warn(
+            { err: error, guildId: player.guildId, nodeId: player.node?.id ?? null },
+            'Falha ao enviar stopPlaying ao nó Lavalink; limpando estado local',
+          );
+          if (clearQueue && player.queue.tracks.length > 0) {
+            await player.queue.splice(0, player.queue.tracks.length).catch(() => {
+              player.queue.tracks.splice(0, player.queue.tracks.length);
+            });
+          }
+          return player;
+        } finally {
+          player.queue.current = null;
+          player.playing = false;
+          player.paused = false;
+        }
       },
-      setVolume: (volume: number) => player.setVolume(volume),
+      setVolume: async (volume: number) => {
+        await ensurePlayerOnReadyNode(player);
+        const prevVolume = player.volume;
+        const prevLavalinkVolume = player.lavalinkVolume;
+        try {
+          return await player.setVolume(volume);
+        } catch (error) {
+          player.volume = prevVolume;
+          player.lavalinkVolume = prevLavalinkVolume;
+          throw error;
+        }
+      },
       setRepeatMode: (mode) => player.setRepeatMode(mode),
       changeVoiceState: (data) => player.changeVoiceState(data),
     };
@@ -349,7 +474,8 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
       if (!isNodeReady(node)) {
         continue;
       }
-      const score = scoreLavalinkNode(node);
+      const health = getNodeHealth(node.id);
+      const score = scoreLavalinkNode(node, health.rapidDisconnectStreak);
       if (score < bestScore) {
         bestScore = score;
         bestNode = node;
@@ -404,6 +530,14 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
       return countHumansInVoiceChannel(channel) === 0;
     },
 
+    isBotInVoiceChannel(guildId: string): boolean {
+      return Boolean(deps.client.guilds.cache.get(guildId)?.members?.me?.voice?.channelId);
+    },
+
+    async forceDisconnectVoice(guildId: string): Promise<void> {
+      sendVoiceDisconnectPacket(guildId);
+    },
+
     getPlayer(guildId: string): GatewayPlayer | null {
       const player = lavalink.getPlayer(guildId);
       return player ? wrapPlayer(player) : null;
@@ -424,8 +558,26 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
 
     async destroyPlayer(guildId: string, reason?: string): Promise<void> {
       pendingAutoAdvance.delete(guildId);
-      if (lavalink.getPlayer(guildId)) {
+      const existing = lavalink.getPlayer(guildId);
+      if (!existing) {
+        return;
+      }
+
+      try {
         await lavalink.destroyPlayer(guildId, reason);
+      } catch (error) {
+        deps.logger.warn(
+          { err: error, guildId, nodeId: existing.node?.id ?? null, reason },
+          'Falha ao destruir player no nó Lavalink; encerrando conexão de voz e estado local',
+        );
+        sendVoiceDisconnectPacket(guildId);
+        const stillPresent = lavalink.getPlayer(guildId);
+        if (stillPresent) {
+          stillPresent.setData('internal_destroywithoutdisconnect', true);
+          stillPresent.connected = false;
+          lavalink.deletePlayer(guildId);
+        }
+        await deps.queueStore.delete(guildId).catch(() => undefined);
       }
     },
 
@@ -601,6 +753,27 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
 
   function bindEvents(musicService: MusicService): void {
     lavalink.nodeManager.on('connect', (node) => {
+      if (!node.connected) {
+        node.info = null;
+        deps.logger.debug(
+          { nodeId: node.id, host: node.options.host },
+          'Evento connect ignorado porque o socket do nó Lavalink já foi encerrado',
+        );
+        return;
+      }
+
+      const state = getNodeHealth(node.id);
+      clearStabilityTimer(state);
+      state.connectedAt = Date.now();
+      const stabilityTimer = setTimeout(() => {
+        if (node.connected) {
+          resetNodeHealth(node, state);
+        }
+        state.stabilityTimer = null;
+      }, NODE_STABILITY_WINDOW_MS);
+      stabilityTimer.unref?.();
+      state.stabilityTimer = stabilityTimer;
+
       deps.logger.info(
         {
           nodeId: node.id,
@@ -615,6 +788,56 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
     });
 
     lavalink.nodeManager.on('disconnect', (node, reason) => {
+      const state = getNodeHealth(node.id);
+      clearStabilityTimer(state);
+
+      // lavalink-client retains stale node.info/node.sessionId across WS closes; clear them here.
+      node.info = null;
+      node.sessionId = null;
+
+      const reasonText =
+        reason && typeof reason === 'object' && 'reason' in reason
+          ? String((reason as { reason?: unknown }).reason ?? '')
+          : '';
+      const isDeliberate = DELIBERATE_DISCONNECT_REASONS.has(reasonText);
+
+      if (!isDeliberate) {
+        const wasShortLived =
+          state.connectedAt === null || Date.now() - state.connectedAt < NODE_STABILITY_WINDOW_MS;
+        state.rapidDisconnectStreak = wasShortLived ? state.rapidDisconnectStreak + 1 : 1;
+        state.connectedAt = null;
+
+        const nextRetryDelay = Math.min(
+          MAX_NODE_RETRY_DELAY_MS,
+          DEFAULT_NODE_RETRY_DELAY_MS * 2 ** Math.max(0, state.rapidDisconnectStreak - 1),
+        );
+        node.options.retryDelay = nextRetryDelay;
+
+        if (state.rapidDisconnectStreak >= 3) {
+          const hasPlayersOnNode = Array.from(lavalink.players.values()).some(
+            (player) => player.node?.id === node.id,
+          );
+          if (!hasPlayersOnNode) {
+            node.options.sessionId = undefined;
+          }
+        }
+
+        const logPayload = {
+          nodeId: node.id,
+          host: node.options.host,
+          reason,
+          rapidDisconnectStreak: state.rapidDisconnectStreak,
+          retryDelayMs: nextRetryDelay,
+        };
+        if (state.rapidDisconnectStreak <= 3 || state.rapidDisconnectStreak % 5 === 0) {
+          deps.logger.warn(logPayload, 'Nó Lavalink desconectado');
+        } else {
+          deps.logger.debug(logPayload, 'Nó Lavalink desconectado (backoff ativo)');
+        }
+        return;
+      }
+
+      state.connectedAt = null;
       deps.logger.warn(
         { nodeId: node.id, host: node.options.host, reason },
         'Nó Lavalink desconectado',
@@ -622,7 +845,17 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
     });
 
     lavalink.nodeManager.on('reconnecting', (node) => {
-      deps.logger.info({ nodeId: node.id, host: node.options.host }, 'Reconectando ao nó Lavalink...');
+      const state = getNodeHealth(node.id);
+      const logPayload = {
+        nodeId: node.id,
+        host: node.options.host,
+        retryDelayMs: node.options.retryDelay,
+      };
+      if (state.rapidDisconnectStreak <= 3 || state.rapidDisconnectStreak % 5 === 0) {
+        deps.logger.info(logPayload, 'Reconectando ao nó Lavalink...');
+      } else {
+        deps.logger.debug(logPayload, 'Reconectando ao nó Lavalink...');
+      }
     });
 
     lavalink.nodeManager.on('error', (node, error) => {
@@ -649,6 +882,14 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
         return;
       }
       const record = payload as { op?: unknown; resumed?: unknown; sessionId?: unknown };
+      if (record.op === 'stats') {
+        const state = getNodeHealth(node.id);
+        if (state.connectedAt !== null && Date.now() - state.connectedAt >= NODE_STABILITY_WINDOW_MS) {
+          clearStabilityTimer(state);
+          resetNodeHealth(node, state);
+        }
+        return;
+      }
       if (
         record.op === 'ready' &&
         record.resumed === false &&
@@ -665,6 +906,9 @@ export function createLavalinkManager(deps: CreateLavalinkManagerDeps): Lavalink
                 player.connected = false;
                 lavalink.deletePlayer(player.guildId);
               }
+            }
+            if (!node.connected) {
+              return;
             }
             await musicService.handleNodeConnect(node.id, sessionId);
             await musicService.handleFreshNodeSession(node.id, sessionId);

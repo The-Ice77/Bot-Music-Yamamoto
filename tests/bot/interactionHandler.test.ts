@@ -64,7 +64,9 @@ function makeCommandInteraction(options: {
   replied?: boolean;
 } = {}) {
   const replies: Array<Record<string, unknown>> = [];
+  const editReplies: Array<Record<string, unknown>> = [];
   const followUps: Array<Record<string, unknown>> = [];
+  const deleteReplies: number[] = [];
   let deferred = options.deferred ?? false;
   let replied = options.replied ?? false;
 
@@ -84,16 +86,23 @@ function makeCommandInteraction(options: {
       replied = true;
       replies.push(payload);
     },
+    editReply: async (payload: Record<string, unknown>) => {
+      replied = true;
+      editReplies.push(payload);
+    },
     followUp: async (payload: Record<string, unknown>) => {
       replied = true;
       followUps.push(payload);
+    },
+    deleteReply: async () => {
+      deleteReplies.push(deleteReplies.length + 1);
     },
     deferReply: async () => {
       deferred = true;
     },
   } as unknown as ChatInputCommandInteraction;
 
-  return { interaction, replies, followUps };
+  return { interaction, replies, editReplies, followUps, deleteReplies };
 }
 
 function makeButtonInteraction(options: {
@@ -107,9 +116,12 @@ function makeButtonInteraction(options: {
   memberPerms?: bigint[];
   messageEditError?: unknown;
   callOrder?: string[];
+  enableDeferUpdate?: boolean;
 }) {
   const replies: Array<Record<string, unknown>> = [];
   const deferReplies: Array<Record<string, unknown>> = [];
+  const deferUpdates: number[] = [];
+  const deleteReplies: number[] = [];
   const editReplies: Array<Record<string, unknown>> = [];
   const followUps: Array<Record<string, unknown>> = [];
   const updates: Array<Record<string, unknown>> = [];
@@ -197,6 +209,19 @@ function makeButtonInteraction(options: {
       deferred = true;
       deferReplies.push(payload);
     },
+    ...(options.enableDeferUpdate
+      ? {
+          deferUpdate: async () => {
+            options.callOrder?.push('deferUpdate');
+            deferred = true;
+            deferUpdates.push(deferUpdates.length + 1);
+          },
+          deleteReply: async () => {
+            options.callOrder?.push('deleteReply');
+            deleteReplies.push(deleteReplies.length + 1);
+          },
+        }
+      : {}),
     editReply: async (payload: Record<string, unknown>) => {
       options.callOrder?.push('editReply');
       replied = true;
@@ -223,6 +248,8 @@ function makeButtonInteraction(options: {
     interaction,
     replies,
     deferReplies,
+    deferUpdates,
+    deleteReplies,
     editReplies,
     followUps,
     updates,
@@ -849,5 +876,118 @@ test('handleInteraction handles music:vol_down, music:vol_up, music:mute, and mu
   assert.ok(Array.isArray(viewQueue.replies[0].embeds) && viewQueue.replies[0].embeds.length === 1);
 
   assert.deepEqual(calls, ['adjust:g1:-10', 'adjust:g1:10', 'mute:g1']);
+  db.close();
+});
+
+test('update panel buttons call deferUpdate before musicService and handle success, failure, and throw without deleting panel', async () => {
+  const db = openDatabase(':memory:');
+  const settingsRepo = new GuildSettingsRepository(db);
+  const { logger } = makeSilentLogger();
+  const vc = makeVoiceChannel({ id: 'vc-1', humanCount: 1 });
+
+  // 1. Success: deferUpdate -> musicService.togglePause -> editReply
+  const order: string[] = [];
+  const okService = makeMusicServiceMock({
+    togglePause: async () => {
+      order.push('musicService.togglePause');
+      return { ok: true, paused: true, message: 'Reprodução pausada.' };
+    },
+    getNowPlaying: () => makeSnapshot({ paused: true }),
+  });
+  const okBtn = makeButtonInteraction({
+    customId: PANEL_BUTTON_IDS.toggle,
+    memberVoiceChannel: vc,
+    botVoiceChannel: vc,
+    callOrder: order,
+    enableDeferUpdate: true,
+  });
+  await handleInteraction(okBtn.interaction as unknown as Interaction, {
+    musicService: okService,
+    settingsRepo,
+    logger,
+  });
+  assert.deepEqual(order, ['deferUpdate', 'musicService.togglePause', 'editReply']);
+  assert.equal(okBtn.deferUpdates.length, 1);
+  assert.equal(okBtn.editReplies.length, 1);
+  assert.equal(okBtn.deleteReplies.length, 0);
+
+  // 2. Service failure after deferUpdate -> ephemeral followUp, never deleteReply or overwrite panel via editReply
+  const failService = makeMusicServiceMock({
+    togglePause: async () => ({
+      ok: false,
+      reason: 'NO_ACTIVE_TRACK',
+      message: 'Não há nenhuma música tocando no momento.',
+    }),
+  });
+  const failBtn = makeButtonInteraction({
+    customId: PANEL_BUTTON_IDS.toggle,
+    memberVoiceChannel: vc,
+    botVoiceChannel: vc,
+    enableDeferUpdate: true,
+  });
+  await handleInteraction(failBtn.interaction as unknown as Interaction, {
+    musicService: failService,
+    settingsRepo,
+    logger,
+  });
+  assert.equal(failBtn.deferUpdates.length, 1);
+  assert.equal(failBtn.followUps.length, 1);
+  assert.equal(failBtn.followUps[0].flags, MessageFlags.Ephemeral);
+  assert.equal(failBtn.editReplies.length, 0);
+  assert.equal(failBtn.deleteReplies.length, 0);
+  assert.equal(failBtn.messageEdits.length, 1);
+
+  // 3. Unexpected throw after deferUpdate -> ephemeral followUp, never deleteReply or overwrite panel via editReply
+  const throwService = makeMusicServiceMock({
+    setVolume: async () => {
+      throw new Error('boom');
+    },
+    adjustVolume: async () => {
+      throw new Error('boom');
+    },
+  });
+  const throwBtn = makeButtonInteraction({
+    customId: PANEL_BUTTON_IDS.volumeUp,
+    memberVoiceChannel: vc,
+    botVoiceChannel: vc,
+    enableDeferUpdate: true,
+  });
+  await handleInteraction(throwBtn.interaction as unknown as Interaction, {
+    musicService: throwService,
+    settingsRepo,
+    logger,
+  });
+  assert.equal(throwBtn.deferUpdates.length, 1);
+  assert.equal(throwBtn.followUps.length, 1);
+  assert.equal(throwBtn.followUps[0].flags, MessageFlags.Ephemeral);
+  assert.equal(throwBtn.editReplies.length, 0);
+  assert.equal(throwBtn.deleteReplies.length, 0);
+
+  // 4. Deferred chat command throwing unexpected error deletes public defer and follows up ephemerally
+  const customCommands = new Map<string, SlashCommand>([
+    [
+      'boom-deferred',
+      {
+        data: { name: 'boom-deferred' } as SlashCommand['data'],
+        execute: async (interaction) => {
+          await interaction.deferReply();
+          throw new Error('Falha após defer');
+        },
+      },
+    ],
+  ]);
+  const deferredCmd = makeCommandInteraction({
+    commandName: 'boom-deferred',
+  });
+  await handleInteraction(deferredCmd.interaction as unknown as Interaction, {
+    musicService: okService,
+    settingsRepo,
+    logger,
+    commands: customCommands,
+  });
+  assert.equal(deferredCmd.deleteReplies.length, 1);
+  assert.equal(deferredCmd.followUps.length, 1);
+  assert.equal(deferredCmd.followUps[0].flags, MessageFlags.Ephemeral);
+
   db.close();
 });

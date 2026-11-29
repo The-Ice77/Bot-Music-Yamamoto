@@ -1,5 +1,5 @@
 import { InteractionContextType, SlashCommandBuilder } from 'discord.js';
-import { enforceCommandGuards, replyActionResult } from './guards.js';
+import { enforceCommandGuards, replyActionResult, runDeferredCommandAction } from './guards.js';
 import type { SlashCommand } from './types.js';
 
 export const skipCommand: SlashCommand = {
@@ -25,7 +25,9 @@ export const skipCommand: SlashCommand = {
     }
 
     const amount = interaction.options.getInteger('quantidade') ?? 1;
-    const result = await context.musicService.skip(guard.guildId, amount);
+    const result = await runDeferredCommandAction(interaction, () =>
+      context.musicService.skip(guard.guildId, amount),
+    );
     const title = result.ok && result.endedQueue ? '⏹️ Fila Encerrada' : '⏭️ Música Pulada';
     await replyActionResult(interaction, title, result);
   },

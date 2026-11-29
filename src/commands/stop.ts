@@ -1,5 +1,5 @@
 import { InteractionContextType, SlashCommandBuilder } from 'discord.js';
-import { enforceCommandGuards, replyActionResult } from './guards.js';
+import { enforceCommandGuards, replyActionResult, runDeferredCommandAction } from './guards.js';
 import type { SlashCommand } from './types.js';
 
 export const stopCommand: SlashCommand = {
@@ -17,7 +17,9 @@ export const stopCommand: SlashCommand = {
       return;
     }
 
-    const result = await context.musicService.stop(guard.guildId);
+    const result = await runDeferredCommandAction(interaction, () =>
+      context.musicService.stop(guard.guildId),
+    );
     await replyActionResult(interaction, '⏹️ Reprodução Parada', result);
   },
 };

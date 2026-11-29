@@ -197,11 +197,50 @@ export async function replyEphemeral(
   interaction: ChatInputCommandInteraction,
   content: string,
 ): Promise<void> {
+  if (interaction.deferred && !interaction.replied) {
+    if (typeof interaction.deleteReply === 'function' && typeof interaction.followUp === 'function') {
+      try {
+        await interaction.deleteReply();
+        await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+        return;
+      } catch {
+        // Fallback to editReply if delete/followUp fails (e.g. partial test mock or network error).
+      }
+    }
+    if (typeof interaction.editReply === 'function') {
+      await interaction.editReply({ content });
+      return;
+    }
+  }
   if (interaction.deferred || interaction.replied) {
     await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
     return;
   }
   await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+}
+
+/**
+ * Defers a public slash command reply concurrently while executing `action` so slow
+ * external Lavalink REST calls never hit Discord's 3-second interaction acknowledgment limit.
+ */
+export async function runDeferredCommandAction<T>(
+  interaction: ChatInputCommandInteraction,
+  action: () => Promise<T>,
+): Promise<T> {
+  const deferPromise =
+    !interaction.deferred && !interaction.replied && typeof interaction.deferReply === 'function'
+      ? interaction.deferReply()
+      : Promise.resolve();
+  const actionPromise = action();
+
+  const [deferOutcome, actionOutcome] = await Promise.allSettled([deferPromise, actionPromise]);
+  if (deferOutcome.status === 'rejected') {
+    throw deferOutcome.reason;
+  }
+  if (actionOutcome.status === 'rejected') {
+    throw actionOutcome.reason;
+  }
+  return actionOutcome.value;
 }
 
 /**
@@ -228,9 +267,13 @@ export async function replyActionResult(
     return;
   }
 
-  await interaction.reply({
-    embeds: [buildStatusEmbed(successTitle, result.message)],
-  });
+  const payload = { embeds: [buildStatusEmbed(successTitle, result.message)] };
+  if ((interaction.deferred || interaction.replied) && typeof interaction.editReply === 'function') {
+    await interaction.editReply(payload);
+    return;
+  }
+
+  await interaction.reply(payload);
 }
 
 /**

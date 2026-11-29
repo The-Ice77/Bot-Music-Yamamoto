@@ -195,6 +195,8 @@ class FakeLavalinkGateway implements LavalinkGateway {
   rehydrateCalls: RehydratePlayerOptions[] = [];
   voiceChannelChecks = new Map<string, VoiceChannelCheckResult>();
   joinTimestamps: Array<{ guildId: string; at: number }> = [];
+  botInVoiceGuilds = new Set<string>();
+  forceDisconnectCalls: string[] = [];
 
   hasConnectedNode(): boolean {
     return this.connectedNode;
@@ -202,6 +204,15 @@ class FakeLavalinkGateway implements LavalinkGateway {
 
   isDiscordReady(): boolean {
     return this.discordReady;
+  }
+
+  isBotInVoiceChannel(guildId: string): boolean {
+    return this.botInVoiceGuilds.has(guildId) || Boolean(this.players.get(guildId)?.connected);
+  }
+
+  async forceDisconnectVoice(guildId: string): Promise<void> {
+    this.forceDisconnectCalls.push(guildId);
+    this.botInVoiceGuilds.delete(guildId);
   }
 
   getPlayer(guildId: string): FakePlayer | null {
@@ -1768,5 +1779,105 @@ test('handleTrackStart sends new panel concurrently with slow old-panel disable 
   }>;
   assert.equal(rows.length, 1);
 
+  db.close();
+});
+
+test('stop disconnects orphan voice channel when player is null and cancels in-flight slow play', async () => {
+  const { db, queueStore, sessionStore, gateway, service } = createHarness();
+
+  // 1. Orphan voice connection (player === null, but bot still in Discord voice)
+  gateway.botInVoiceGuilds.add('g-orphan');
+  await queueStore.set('g-orphan', JSON.stringify({ current: null, tracks: [makeTrack('q1')], previous: [] }));
+  sessionStore.saveActivePlayer({
+    guildId: 'g-orphan',
+    voiceChannelId: 'vc-orphan',
+    textChannelId: 'tc-orphan',
+    repeatMode: 'off',
+    panelChannelId: null,
+    panelMessageId: null,
+  });
+
+  const orphanStop = await service.stop('g-orphan');
+  assert.equal(orphanStop.ok, true);
+  assert.equal(orphanStop.ok && orphanStop.disconnected, true);
+  assert.deepEqual(gateway.forceDisconnectCalls, ['g-orphan']);
+  assert.equal(gateway.isBotInVoiceChannel('g-orphan'), false);
+  assert.equal(sessionStore.getActivePlayer('g-orphan'), null);
+  assert.equal(await queueStore.get('g-orphan'), undefined);
+
+  // 2. Slow search play() cancelled when stop() arrives mid-search
+  let releaseSearch!: (res: GatewaySearchResult) => void;
+  gateway.searchHandler = () =>
+    new Promise((resolve) => {
+      releaseSearch = resolve;
+    });
+
+  const slowPlay = service.play({
+    guildId: 'g-cancel',
+    voiceChannelId: 'vc-cancel',
+    textChannelId: 'tc-cancel',
+    query: 'https://www.youtube.com/watch?v=slowcancel',
+    requester: { id: 'u1' },
+  });
+  await delay(10);
+
+  const midStop = await service.stop('g-cancel');
+  assert.equal(midStop.ok, true);
+
+  releaseSearch({
+    loadType: 'track',
+    tracks: [makeTrack('slowcancel')],
+    playlist: null,
+    exception: null,
+  });
+
+  const playRes = await slowPlay;
+  assert.equal(playRes.ok, false);
+  if (!playRes.ok) {
+    assert.equal(playRes.reason, 'CANCELLED');
+  }
+  assert.equal(gateway.getPlayer('g-cancel'), null);
+
+  await service.shutdownGracefully();
+  db.close();
+});
+
+test('play does not send duplicate player.connect() when player.connected stays false until playerUpdate', async () => {
+  const { db, gateway, service } = createHarness();
+
+  const origCreatePlayer = gateway.createPlayer.bind(gateway);
+  let connectCount = 0;
+  gateway.createPlayer = async (options) => {
+    const player = await origCreatePlayer(options);
+    // Mimic real lavalink-client behavior where connect() sends op:4 and connected remains false until Lavalink playerUpdate
+    player.connect = async () => {
+      connectCount += 1;
+      player.connectCalls += 1;
+    };
+    return player;
+  };
+
+  gateway.searchHandler = async () => {
+    await delay(15);
+    return {
+      loadType: 'track',
+      tracks: [makeTrack('single-connect')],
+      playlist: null,
+      exception: null,
+    };
+  };
+
+  const res = await service.play({
+    guildId: 'g-once',
+    voiceChannelId: 'vc-1',
+    textChannelId: 'tc-1',
+    query: 'https://www.youtube.com/watch?v=once1',
+    requester: { id: 'u1' },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(connectCount, 1);
+
+  await service.shutdownGracefully();
   db.close();
 });

@@ -158,6 +158,8 @@ export interface LavalinkGateway {
   validateVoiceChannel(guildId: string, voiceChannelId: string): Promise<VoiceChannelCheckResult>;
   isDiscordReady?(): boolean;
   isVoiceChannelEmpty?(guildId: string): boolean;
+  isBotInVoiceChannel?(guildId: string): boolean;
+  forceDisconnectVoice?(guildId: string): Promise<void>;
 }
 
 export interface NowPlayingPanelPayload {
@@ -211,7 +213,8 @@ export type PlayResult =
         | 'NO_NODE'
         | 'QUEUE_FULL'
         | 'LOAD_FAILED'
-        | 'NOT_FOUND';
+        | 'NOT_FOUND'
+        | 'CANCELLED';
       message: string;
     };
 
@@ -427,6 +430,7 @@ export class MusicService {
   private readonly guildLocks = new Map<string, Promise<void>>();
   private readonly voiceConnectLocks = new Map<string, Promise<void>>();
   private readonly pendingPlayCount = new Map<string, number>();
+  private readonly stopGenerationByGuild = new Map<string, number>();
   private readonly speculativeGuildPlayers = new Set<string>();
   private readonly playbackTimingByGuild = new Map<
     string,
@@ -514,6 +518,7 @@ export class MusicService {
         : { query: classification.query };
 
     const totalStart = performance.now();
+    const playGeneration = this.stopGenerationByGuild.get(input.guildId) ?? 0;
     let searchMs = 0;
     let voiceConnectMs = 0;
     let playPatchMs = 0;
@@ -571,6 +576,20 @@ export class MusicService {
         (preConnectOutcome.status === 'fulfilled' && Boolean(preConnectOutcome.value?.created)) ||
         this.speculativeGuildPlayers.has(input.guildId);
 
+      if ((this.stopGenerationByGuild.get(input.guildId) ?? 0) !== playGeneration) {
+        if (shouldCleanupSpeculative) {
+          await this.cleanupSpeculativePlayerIfIdle(input.guildId);
+        }
+        return {
+          ok: false,
+          reason: 'CANCELLED',
+          message: 'A reprodução foi interrompida enquanto a música era carregada.',
+        };
+      }
+
+      const preConnected =
+        preConnectOutcome.status === 'fulfilled' && preConnectOutcome.value !== null;
+
       if (searchOutcome.status === 'rejected') {
         this.logger.warn(
           { err: searchOutcome.reason, guildId: input.guildId },
@@ -621,6 +640,17 @@ export class MusicService {
       const candidates = isPlaylist ? searchResult.tracks : [searchResult.tracks[0]];
 
       return await this.withGuildLock(input.guildId, async () => {
+        if ((this.stopGenerationByGuild.get(input.guildId) ?? 0) !== playGeneration) {
+          if (this.speculativeGuildPlayers.has(input.guildId)) {
+            await this.cleanupSpeculativePlayerIfIdleUnlocked(input.guildId);
+          }
+          return {
+            ok: false,
+            reason: 'CANCELLED',
+            message: 'A reprodução foi interrompida enquanto a música era carregada.',
+          };
+        }
+
         this.speculativeGuildPlayers.delete(input.guildId);
 
         const existingBeforeEnsure = this.gateway.getPlayer(input.guildId);
@@ -643,7 +673,7 @@ export class MusicService {
         let player: GatewayPlayer;
         if (
           existingBeforeEnsure &&
-          existingBeforeEnsure.connected &&
+          (existingBeforeEnsure.connected || preConnected) &&
           (!existingBeforeEnsure.voiceChannelId ||
             existingBeforeEnsure.voiceChannelId === input.voiceChannelId)
         ) {
@@ -879,8 +909,7 @@ export class MusicService {
     this.pausedByEmptyChannel.delete(guildId);
 
     if (amount > player.queue.tracks.length) {
-      await player.stopPlaying(true, false);
-      await this.disableActivePanel(guildId);
+      await Promise.all([player.stopPlaying(true, false), this.disableActivePanel(guildId)]);
       this.persistActiveSession(guildId, player, undefined, undefined, null);
 
       const settings = this.settingsRepo.getOrDefault(guildId);
@@ -931,14 +960,8 @@ export class MusicService {
    * Stops playback and clears the queue, disconnecting only when 24/7 mode is disabled.
    */
   async stop(guildId: string): Promise<StopResult> {
-    const player = this.gateway.getPlayer(guildId);
-    if (!player) {
-      return {
-        ok: false,
-        reason: 'NO_PLAYER',
-        message: 'Não há nenhuma reprodução ativa no momento.',
-      };
-    }
+    const stopStart = performance.now();
+    this.bumpStopGeneration(guildId);
 
     this.timers.cancel(guildId);
     this.stopPanelUpdater(guildId);
@@ -947,12 +970,55 @@ export class MusicService {
     this.speculativeGuildPlayers.delete(guildId);
     this.circuitBreaker.reset(guildId);
     this.pausedByEmptyChannel.delete(guildId);
-    await this.disableActivePanel(guildId);
-    await player.stopPlaying(true, false);
+
+    const player = this.gateway.getPlayer(guildId);
+    if (!player) {
+      if (this.gateway.isBotInVoiceChannel?.(guildId)) {
+        this.botInitiatedDisconnects.add(guildId);
+        this.emptyGuildChannels.delete(guildId);
+        this.sessionStore.deleteActivePlayer(guildId);
+        await Promise.all([
+          this.disableActivePanel(guildId),
+          this.gateway.forceDisconnectVoice?.(guildId) ?? Promise.resolve(),
+          this.queueStore.delete(guildId).catch(() => undefined),
+        ]);
+        this.logger.info(
+          {
+            guildId,
+            orphanVoiceDisconnected: true,
+            stopMs: Math.round((performance.now() - stopStart) * 100) / 100,
+          },
+          'Comando stop processado',
+        );
+        return {
+          ok: true,
+          disconnected: true,
+          message: 'Reprodução parada, fila limpa e desconectado do canal de voz.',
+        };
+      }
+
+      return {
+        ok: false,
+        reason: 'NO_PLAYER',
+        message: 'Não há nenhuma reprodução ativa no momento.',
+      };
+    }
 
     const settings = this.settingsRepo.getOrDefault(guildId);
     if (settings.alwaysOn247) {
+      const disablePanelPromise = this.disableActivePanel(guildId);
+      await player.stopPlaying(true, false);
       this.persistActiveSession(guildId, player, undefined, undefined, null);
+      await disablePanelPromise;
+      this.logger.info(
+        {
+          guildId,
+          nodeId: player.nodeId ?? null,
+          alwaysOn247: true,
+          stopMs: Math.round((performance.now() - stopStart) * 100) / 100,
+        },
+        'Comando stop processado',
+      );
       return {
         ok: true,
         disconnected: false,
@@ -961,6 +1027,15 @@ export class MusicService {
     }
 
     await this.disconnectBotInitiated(guildId, 'stop');
+    this.logger.info(
+      {
+        guildId,
+        nodeId: player.nodeId ?? null,
+        alwaysOn247: false,
+        stopMs: Math.round((performance.now() - stopStart) * 100) / 100,
+      },
+      'Comando stop processado',
+    );
     return {
       ok: true,
       disconnected: true,
@@ -1641,6 +1716,7 @@ export class MusicService {
       return;
     }
 
+    this.bumpStopGeneration(guildId);
     this.timers.cancel(guildId);
     this.stopPanelUpdater(guildId);
     this.previousVolumeByGuild.delete(guildId);
@@ -2037,7 +2113,7 @@ export class MusicService {
     this.previousVolumeByGuild.delete(guildId);
     this.playbackTimingByGuild.delete(guildId);
     this.speculativeGuildPlayers.delete(guildId);
-    await this.disableActivePanel(guildId);
+    const disablePanelPromise = this.disableActivePanel(guildId);
     this.sessionStore.deleteActivePlayer(guildId);
 
     const player = this.gateway.getPlayer(guildId);
@@ -2049,6 +2125,8 @@ export class MusicService {
         this.disconnectingGuilds.delete(guildId);
       }
     }
+
+    await disablePanelPromise;
   }
 
   private async disableActivePanel(guildId: string): Promise<void> {
@@ -2258,27 +2336,37 @@ export class MusicService {
     this.preResolver.scheduleNext(guildId, () => this.gateway.getPlayer(guildId));
   }
 
+  private bumpStopGeneration(guildId: string): number {
+    const next = (this.stopGenerationByGuild.get(guildId) ?? 0) + 1;
+    this.stopGenerationByGuild.set(guildId, next);
+    return next;
+  }
+
   private async cleanupSpeculativePlayerIfIdle(guildId: string): Promise<void> {
     await this.withGuildLock(guildId, async () => {
-      const player = this.gateway.getPlayer(guildId);
-      if (!player) {
-        this.speculativeGuildPlayers.delete(guildId);
-        return;
-      }
-      if (player.playing || player.queue.current || player.queue.tracks.length > 0) {
-        this.speculativeGuildPlayers.delete(guildId);
-        return;
-      }
-      if (this.settingsRepo.getOrDefault(guildId).alwaysOn247) {
-        this.speculativeGuildPlayers.delete(guildId);
-        return;
-      }
-      if ((this.pendingPlayCount.get(guildId) ?? 0) > 1) {
-        return;
-      }
-      this.speculativeGuildPlayers.delete(guildId);
-      await this.disconnectBotInitiated(guildId, 'searchFailed');
+      await this.cleanupSpeculativePlayerIfIdleUnlocked(guildId);
     });
+  }
+
+  private async cleanupSpeculativePlayerIfIdleUnlocked(guildId: string): Promise<void> {
+    const player = this.gateway.getPlayer(guildId);
+    if (!player) {
+      this.speculativeGuildPlayers.delete(guildId);
+      return;
+    }
+    if (player.playing || player.queue.current || player.queue.tracks.length > 0) {
+      this.speculativeGuildPlayers.delete(guildId);
+      return;
+    }
+    if (this.settingsRepo.getOrDefault(guildId).alwaysOn247) {
+      this.speculativeGuildPlayers.delete(guildId);
+      return;
+    }
+    if ((this.pendingPlayCount.get(guildId) ?? 0) > 1) {
+      return;
+    }
+    this.speculativeGuildPlayers.delete(guildId);
+    await this.disconnectBotInitiated(guildId, 'searchFailed');
   }
 
   private async ensureVoicePlayerLocked(

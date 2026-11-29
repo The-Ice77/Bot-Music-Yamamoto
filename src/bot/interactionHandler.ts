@@ -31,6 +31,30 @@ async function safeReplyEphemeral(
   logger: AppLogger,
 ): Promise<void> {
   try {
+    if (
+      typeof interaction.isChatInputCommand === 'function' &&
+      interaction.isChatInputCommand() &&
+      interaction.deferred &&
+      !interaction.replied
+    ) {
+      if (
+        typeof interaction.deleteReply === 'function' &&
+        typeof interaction.followUp === 'function'
+      ) {
+        try {
+          await interaction.deleteReply();
+          await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+          return;
+        } catch {
+          // Fall back to editReply if deleting the deferred public reply fails.
+        }
+      }
+      if (typeof interaction.editReply === 'function') {
+        await interaction.editReply({ content });
+        return;
+      }
+    }
+
     if (interaction.deferred || interaction.replied) {
       await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
       return;
@@ -48,9 +72,9 @@ async function finishButtonReply(
   interaction: ButtonInteraction,
   content: string,
   logger: AppLogger,
-  deferredByUs: boolean,
+  deferState: { deferredReply: boolean; deferredUpdate: boolean },
 ): Promise<void> {
-  if (deferredByUs && typeof interaction.editReply === 'function') {
+  if (deferState.deferredReply && typeof interaction.editReply === 'function') {
     try {
       await interaction.editReply({ content });
       return;
@@ -58,6 +82,19 @@ async function finishButtonReply(
       logger.warn(
         { err: error, guildId: interaction.guildId, userId: interaction.user?.id },
         'Falha ao editar resposta efêmera adiada do botão',
+      );
+      return;
+    }
+  }
+
+  if (deferState.deferredUpdate && typeof interaction.followUp === 'function') {
+    try {
+      await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+      return;
+    } catch (error) {
+      logger.warn(
+        { err: error, guildId: interaction.guildId, userId: interaction.user?.id },
+        'Falha ao enviar followUp efêmero após deferUpdate do botão',
       );
       return;
     }
@@ -192,11 +229,15 @@ async function handlePanelButton(
     interaction.customId === PANEL_BUTTON_IDS.volumeUp ||
     interaction.customId === PANEL_BUTTON_IDS.mute;
 
-  let deferredByUs = false;
+  let deferredReply = false;
+  let deferredUpdate = false;
   try {
     if (isNonUpdateControl && typeof interaction.deferReply === 'function') {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      deferredByUs = true;
+      deferredReply = true;
+    } else if (isUpdateControl && typeof interaction.deferUpdate === 'function') {
+      await interaction.deferUpdate();
+      deferredUpdate = true;
     }
 
     let result: { ok: boolean; reason?: string; message: string };
@@ -236,8 +277,10 @@ async function handlePanelButton(
         return;
     }
 
+    const deferState = { deferredReply, deferredUpdate };
+
     if (!result.ok) {
-      await finishButtonReply(interaction, `❌ ${result.message}`, deps.logger, deferredByUs);
+      await finishButtonReply(interaction, `❌ ${result.message}`, deps.logger, deferState);
       if (result.reason === 'NO_PLAYER' || result.reason === 'NO_ACTIVE_TRACK') {
         await disableStaleButtonMessage(interaction, deps.logger);
       }
@@ -246,8 +289,8 @@ async function handlePanelButton(
 
     if (isUpdateControl) {
       const snapshot = deps.musicService.getNowPlaying(guildId);
-      if (snapshot && typeof interaction.update === 'function') {
-        await interaction.update({
+      if (snapshot) {
+        const panelPayload = {
           embeds: [
             buildNowPlayingEmbed({
               track: snapshot.track,
@@ -262,29 +305,37 @@ async function handlePanelButton(
             repeatMode: snapshot.repeatMode,
             volume: snapshot.volume,
           }),
-        });
-        return;
+        };
+
+        if (deferredUpdate && typeof interaction.editReply === 'function') {
+          await interaction.editReply(panelPayload);
+          return;
+        }
+        if (typeof interaction.update === 'function') {
+          await interaction.update(panelPayload);
+          return;
+        }
       }
 
-      await finishButtonReply(interaction, result.message, deps.logger, deferredByUs);
+      await finishButtonReply(interaction, result.message, deps.logger, deferState);
       return;
     }
 
     if (interaction.customId === PANEL_BUTTON_IDS.stop) {
-      await finishButtonReply(interaction, `⏹️ ${result.message}`, deps.logger, deferredByUs);
+      await finishButtonReply(interaction, `⏹️ ${result.message}`, deps.logger, deferState);
       await disableStaleButtonMessage(interaction, deps.logger);
       return;
     }
 
     if (interaction.customId === PANEL_BUTTON_IDS.skip) {
-      await finishButtonReply(interaction, `⏭️ ${result.message}`, deps.logger, deferredByUs);
+      await finishButtonReply(interaction, `⏭️ ${result.message}`, deps.logger, deferState);
       if (endedQueue) {
         await disableStaleButtonMessage(interaction, deps.logger);
       }
       return;
     }
 
-    await finishButtonReply(interaction, `🔀 ${result.message}`, deps.logger, deferredByUs);
+    await finishButtonReply(interaction, `🔀 ${result.message}`, deps.logger, deferState);
   } catch (error) {
     deps.logger.error(
       {
@@ -299,7 +350,7 @@ async function handlePanelButton(
       interaction,
       'Ocorreu um erro inesperado ao processar este botão. Tente novamente.',
       deps.logger,
-      deferredByUs,
+      { deferredReply, deferredUpdate },
     );
   }
 }
