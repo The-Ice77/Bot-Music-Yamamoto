@@ -164,12 +164,54 @@ export function createBot(env: EnvConfig, options: CreateBotOptions = {}): BotRu
     void handleVoiceStateUpdate(oldState, newState, musicService, logger);
   });
 
+  let loginWatchdog: NodeJS.Timeout | null = null;
+  function clearLoginWatchdog(): void {
+    if (loginWatchdog !== null) {
+      clearTimeout(loginWatchdog);
+      loginWatchdog = null;
+    }
+  }
+
+  client.rest.on('rateLimited', (info) => {
+    logger.warn(
+      {
+        route: info.route,
+        method: info.method,
+        retryAfterMs: info.retryAfter,
+        global: info.global,
+        scope: info.scope,
+      },
+      'Rate limit REST do Discord atingido',
+    );
+  });
+
+  client.on(Events.ShardError, (error, shardId) => {
+    logger.error({ err: error, shardId }, 'Erro no WebSocket (shard) do Discord');
+  });
+
+  client.on(Events.ShardDisconnect, (closeEvent, shardId) => {
+    logger.warn(
+      { code: closeEvent.code, reason: closeEvent.reason, shardId },
+      'WebSocket (shard) do Discord desconectado',
+    );
+  });
+
+  client.on(Events.ShardReconnecting, (shardId) => {
+    logger.info({ shardId }, 'Reconectando WebSocket (shard) do Discord...');
+  });
+
+  client.on(Events.Invalidated, () => {
+    logger.error('Sessão do cliente Discord invalidada');
+  });
+
   client.once(Events.ClientReady, (readyClient) => {
+    clearLoginWatchdog();
     logger.info(
       { tag: readyClient.user.tag, guildCount: readyClient.guilds.cache.size },
       'Bot conectado ao Discord',
     );
 
+    logger.info({ nodeCount: lavalink.nodeManager.nodes.size }, 'Inicializando nós Lavalink...');
     void lavalink
       .init({
         id: readyClient.user.id,
@@ -197,10 +239,43 @@ export function createBot(env: EnvConfig, options: CreateBotOptions = {}): BotRu
       );
     }
 
-    await client.login(env.DISCORD_TOKEN);
+    const configuredNodes = (
+      env.lavalinkNodes && env.lavalinkNodes.length > 0
+        ? env.lavalinkNodes
+        : [
+            {
+              id: 'main',
+              host: env.LAVALINK_HOST,
+              port: env.LAVALINK_PORT,
+              secure: env.LAVALINK_SECURE,
+            },
+          ]
+    ).map((node) => ({
+      id: node.id,
+      host: node.host,
+      port: node.port,
+      secure: node.secure,
+    }));
+
+    logger.info({ nodes: configuredNodes }, 'Iniciando login no Discord...');
+    clearLoginWatchdog();
+    loginWatchdog = setTimeout(() => {
+      logger.warn(
+        'Login no Discord ainda aguardando após 15s (possível rate limit 429 no IP compartilhado do host ou instabilidade de rede)',
+      );
+    }, 15_000);
+    loginWatchdog.unref?.();
+
+    try {
+      await client.login(env.DISCORD_TOKEN);
+    } catch (error) {
+      clearLoginWatchdog();
+      throw error;
+    }
   }
 
   async function shutdown(reason = 'manual'): Promise<void> {
+    clearLoginWatchdog();
     if (shutdownPromise) {
       return shutdownPromise;
     }

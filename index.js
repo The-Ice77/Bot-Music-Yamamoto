@@ -67,6 +67,8 @@ if (needsBuild()) {
     process.exit(1);
   }
 
+  process.stdout.write('[boot] Compilando TypeScript...\n');
+  const buildStart = Date.now();
   const result = spawnSync(process.execPath, [tscBin], {
     cwd: rootDir,
     stdio: 'inherit',
@@ -75,11 +77,21 @@ if (needsBuild()) {
   if (result.error || result.status !== 0) {
     if (result.error) {
       process.stderr.write(`Falha ao compilar TypeScript: ${result.error.message}\n`);
+    } else if (result.signal) {
+      process.stderr.write(
+        `Compilação TypeScript interrompida pelo sinal ${result.signal} (possível limite de memória/OOM no container).\n`,
+      );
+    } else {
+      process.stderr.write(`Compilação TypeScript falhou com código ${result.status}.\n`);
     }
     process.exit(result.status ?? 1);
   }
+
+  const elapsedMs = Date.now() - buildStart;
+  process.stdout.write(`[boot] Compilação TypeScript concluída em ${elapsedMs}ms.\n`);
 }
 
+process.stdout.write('[boot] Iniciando bot...\n');
 const { main, formatStartupError } = await import(pathToFileURL(distEntry).href);
 
 main().catch((error) => {

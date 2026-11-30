@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GatewayIntentBits, type VoiceState } from 'discord.js';
+import { Events, GatewayIntentBits, type VoiceState } from 'discord.js';
 import { loadEnv, type EnvConfig } from '../../src/config/env.ts';
 import { openDatabase } from '../../src/db/database.ts';
 import { SessionStoreRepository } from '../../src/db/sessionStoreRepository.ts';
@@ -330,10 +330,16 @@ test('createBot wires minimal intents, Lavalink options, raw forwarding, Spotify
   bot.lavalink.emit('playerDisconnect', { guildId: 'g1' } as never, 'vc-1');
   assert.equal(disconnectCalls, 0);
 
+  // REST rate-limit and Discord shard diagnostic listeners are wired
+  assert.ok(bot.client.rest.listenerCount('rateLimited') >= 1);
+  assert.ok(bot.client.listenerCount(Events.ShardError) >= 1);
+
   // Boot warns when Spotify credentials are missing without failing
   bot.client.login = async () => 'mock-token';
   await bot.start();
   assert.match(chunks.join(''), /Spotify/i);
+  assert.equal(chunks.join('').includes('lavalink-password'), false);
+  assert.equal(chunks.join('').includes('test-token'), false);
 
   // Graceful shutdown cancels timers, destroys Discord client, closes SQLite, never destroys players
   let destroyPlayerCalled = false;
